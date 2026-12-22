@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.14"
 dependencies = [
     "cartopy>=0.26.0",
+    "cdsapi>=0.7.7",
     "matplotlib>=3.11.2",
     "piaf-datalake",
     "pycontrails>=0.67.0",
