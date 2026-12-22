@@ -1,0 +1,89 @@
+version: 2
+
+# [mode:production]
+# Every ecosystem: every week (Monday, 05:00 UTC), the minor and patch
+# updates in one PR (merged by CI's automerge job once green), each major update in its
+# own PR, and nothing younger than 7 days, so that a broken or compromised release has
+# time to be pulled. Security updates (Settings > Advanced Security > Dependabot security
+# updates) do not wait for the schedule.
+# [/mode]
+# [mode:research]
+# Every ecosystem: every month (the 1st, 05:00 UTC), the minor and patch updates in one
+# PR, each major update in its own PR, and nothing younger than 7 days, so that a broken or
+# compromised release has time to be pulled. CI does not run on these PRs (it runs on its
+# own only for dev): merge them by hand once `make check` passes on their branch. Security
+# updates (Settings > Advanced Security > Dependabot security updates) do not wait for the
+# schedule.
+# [/mode]
+updates:
+  - package-ecosystem: "uv"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+    cooldown:
+      default-days: 7
+    groups:
+      uv:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: "pre-commit"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "05:00"
+    cooldown:
+      default-days: 7
+    groups:
+      pre-commit:
+        update-types: ["minor", "patch"]
+
+  # - package-ecosystem: "npm"
+  #   directory: "/"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #     time: "05:00"
+  #   cooldown:
+  #     default-days: 7
+  #   groups:
+  #     npm:
+  #       update-types: ["minor", "patch"]
+
+  # - package-ecosystem: "docker"
+  #   directory: "/"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #     time: "05:00"
+  #   cooldown:
+  #     default-days: 7
+  #   groups:
+  #     docker:
+  #       update-types: ["minor", "patch"]
+
+  # - package-ecosystem: "docker-compose"
+  #   directory: "/"
+  #   schedule:
+  #     interval: "weekly"
+  #     day: "monday"
+  #     time: "05:00"
+  #   cooldown:
+  #     default-days: 7
+  #   groups:
+  #     docker-compose:
+  #       update-types: ["minor", "patch"]

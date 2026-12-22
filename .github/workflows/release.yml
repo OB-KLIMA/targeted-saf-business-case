@@ -1,0 +1,131 @@
+name: Release
+
+# Releases dev: runs CI, increments the version, dates the [Unreleased] section of
+# CHANGELOG.md (Keep a Changelog), commits both, then pushes in one atomic push that
+# commit to dev, the same commit to prod (a fast-forward, never forced) and the tag
+# vX.Y.Z, and creates the GitHub Release as a draft, with that section as its notes:
+# check it, then publish it.
+# Actions > Release > Run workflow, on dev, choosing which part of the version to bump.
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: The part of the version to increment (SemVer)
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+
+permissions:
+  contents: read
+
+# One release at a time.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  # `uv version --bump` relocks (the project's own version is in uv.lock) but syncs nothing.
+  UV_NO_SYNC: "1"
+
+jobs:
+  ci:
+    name: CI
+    # ci.yml's automerge job asks for these. It is skipped here (not a pull request), but a
+    # called workflow can never be granted more than its caller holds.
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    name: Release
+    needs: ci
+    # The repository variable RUNNER, if set, names the runner (self-hosted);
+    # GitHub's otherwise.
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Refuse anything but dev
+        if: github.ref != 'refs/heads/dev'
+        env:
+          REF: ${{ github.ref_name }}
+        run: |
+          echo "::error::A release is run from dev, not from ${REF}."
+          exit 1
+
+      # The commit CI just tested; full history, to compare it with prod below. The token
+      # stays in the git configuration: the push needs it.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: true # zizmor: ignore[artipacked]
+
+      - name: Check that prod can fast-forward to dev
+        run: |
+          git merge-base --is-ancestor origin/prod HEAD || {
+            echo "::error::prod has commits that dev does not: it cannot be fast-forwarded."
+            exit 1
+          }
+
+      # The section under `## [Unreleased]`, up to the next version or the links at the
+      # bottom: the release notes.
+      - name: Read the release notes from the changelog
+        run: |
+          awk '/^## \[/ { keep = /^## \[Unreleased\]/; next } /^\[.+\]: / { keep = 0 } keep' \
+            CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" || {
+            echo "::error::CHANGELOG.md has nothing under [Unreleased]: nothing to release."
+            exit 1
+          }
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Increment the version
+        id: version
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          uv version --bump "$BUMP"
+          echo "tag=v$(uv version --short)" >> "$GITHUB_OUTPUT"
+
+      # Keep a Changelog: the version and its date under a new empty [Unreleased], and the
+      # links at the bottom, [Unreleased] from the new tag and the version from the
+      # previous one (or its tag alone, for the first release).
+      - name: Date the changelog
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          if previous="$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null)"; then
+            link="${url}/compare/${previous}...${TAG}"
+          else
+            link="${url}/releases/tag/${TAG}"
+          fi
+          sed -i \
+            -e "s|^## \[Unreleased\]\$|## [Unreleased]\n\n## [${TAG#v}] - $(date -u +%F)|" \
+            -e "s|^\[Unreleased\]: .*|[Unreleased]: ${url}/compare/${TAG}...HEAD\n[${TAG#v}]: ${link}|" \
+            CHANGELOG.md
+
+      - name: Commit, tag and push
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --message "chore(release): ${TAG}" -- pyproject.toml uv.lock CHANGELOG.md
+          git tag --annotate "$TAG" --message "$TAG"
+          git push --atomic origin HEAD:refs/heads/dev HEAD:refs/heads/prod "refs/tags/${TAG}"
+
+      # A draft, which only the maintainers see, with the notes from CHANGELOG.md: check
+      # it (Releases > the draft), then Publish release. The tag is already pushed.
+      - name: Create the GitHub Release (draft)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          url="$(gh release create "$TAG" --verify-tag --draft \
+            --notes-file "$RUNNER_TEMP/notes.md" --title "$TAG")"
+          echo "Draft release: [${TAG}](${url}). Check it, then publish it." \
+            >> "$GITHUB_STEP_SUMMARY"

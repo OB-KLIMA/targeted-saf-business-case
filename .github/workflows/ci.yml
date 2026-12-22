@@ -1,0 +1,148 @@
+name: CI
+
+# Runs on its own only for dev: its pull requests and pushes. prod is not a trigger: it only
+# ever receives commits already tested on dev (release.yml fast-forwards it). A repository
+# without dev (a research project, on main) runs CI only by hand or from another workflow.
+on:
+  pull_request:
+    branches: [dev]
+  push:
+    branches: [dev]
+  # release.yml runs these checks before releasing.
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Cancel a running CI when a new commit is pushed to the same branch or PR. Called by
+# release.yml, `github.workflow` is the caller's: "-ci-" keeps the two groups apart.
+concurrency:
+  group: ${{ github.workflow }}-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Each job syncs once, with `uv sync --locked`; `uv run` then uses that environment as
+  # is: no implicit sync, and so no implicit relock.
+  UV_NO_SYNC: "1"
+
+jobs:
+  lint:
+    name: Lint, format & type check
+    # The repository variable RUNNER, if set, names the runner (self-hosted);
+    # GitHub's otherwise.
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      # --locked also fails if uv.lock is out of date with pyproject.toml.
+      - run: uv sync --locked
+      - name: Ruff lint
+        run: uv run ruff check --output-format=github
+      - name: Ruff format
+        run: uv run ruff format --check --diff
+      - name: Mypy
+        run: uv run mypy
+
+  # [mode:production]
+  test:
+    name: Tests
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run pytest
+  # [/mode]
+
+  # What a user installing the wheel gets: a dependency missing from the runtime
+  # requirements, or a file missing from the package, fails here but not in the test job,
+  # whose environment has the dev groups and reads the source tree.
+  wheel:
+    name: Wheel installs and imports
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      - name: Build the wheel
+        run: uv build --wheel --out-dir "$RUNNER_TEMP/dist"
+      # No groups, at uv.lock's versions: a constraint pins a version without adding a
+      # requirement, so a dependency the wheel does not declare stays missing.
+      - name: Install the wheel in a clean environment
+        run: |
+          uv export --locked --no-default-groups --no-emit-project --no-hashes \
+            --output-file "$RUNNER_TEMP/constraints.txt"
+          uv venv "$RUNNER_TEMP/wheel-env"
+          uv pip install --python "$RUNNER_TEMP/wheel-env" \
+            --constraints "$RUNNER_TEMP/constraints.txt" "$RUNNER_TEMP"/dist/*.whl
+      # Outside the checkout, so that nothing is imported from the source tree.
+      - name: Import the package
+        working-directory: ${{ runner.temp }}
+        run: wheel-env/bin/python -c "import template_repo"
+
+  security:
+    name: Security scan
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+      # All groups, so that pip-audit also covers the dev, test and docs tools.
+      - run: uv sync --locked --all-groups
+      # [mode:production]
+      - name: Bandit (code security)
+        run: uv run --with bandit bandit -r src/ tests/ -c pyproject.toml --severity-level medium
+      # [/mode]
+      # [mode:research]
+      - name: Bandit (code security)
+        run: uv run --with bandit bandit -r src/ -c pyproject.toml --severity-level medium
+      # [/mode]
+      - name: pip-audit (dependency vulnerabilities)
+        run: uv run --with pip-audit pip-audit
+
+  # Merges a Dependabot minor or patch update once every other job is green; a major one
+  # stays open for a human. A job of CI rather than GitHub's auto-merge, which needs
+  # branch protection: neither is available to a private repository on the Free plan.
+  automerge:
+    name: Automerge
+    needs:
+      - lint
+      # [mode:production]
+      - test
+      # [/mode]
+      - wheel
+      - security
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ${{ vars.RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v3
+      # --match-head-commit: never merge a commit these jobs did not test.
+      - name: Merge a minor or patch update
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+          || steps.metadata.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_URL" --squash --match-head-commit "$HEAD_SHA"
