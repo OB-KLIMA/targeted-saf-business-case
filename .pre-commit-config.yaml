@@ -81,7 +81,7 @@ repos:
   # keep uv.lock up to date
   - repo: https://github.com/astral-sh/uv-pre-commit
     # uv version.
-    rev: 0.13.9
+    rev: 0.13.15
     hooks:
       - id: uv-lock
 
