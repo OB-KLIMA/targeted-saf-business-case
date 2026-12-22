@@ -1,5 +1,6 @@
 # Project-specific files
-
+# Figures written by the notebooks
+plots/
 
 # Logs
 logs/
