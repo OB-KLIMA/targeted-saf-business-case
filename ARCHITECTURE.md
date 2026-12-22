@@ -23,3 +23,5 @@ piaf-datalake (weather, Eurocontrol flights) ──> targeted_saf ──> notebo
 | `src/targeted_saf/`    | The installable package.                                   |
 | `src/targeted_saf/config.py` | Settings, read from the environment and `.env`.      |
 | `notebooks/`            | The analysis behind the business case.                     |
+| `scripts/eurocontrol_flights.py` | The notebook's contrail impact analysis over several days: a map per day in `plots/`, a CSV in `output/`. |
+| `scripts/slurm/`        | Slurm jobs running the script on 1-10 January and 1-10 July 2025. |
