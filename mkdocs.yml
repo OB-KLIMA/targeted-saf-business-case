@@ -1,5 +1,5 @@
-site_name: template-repo
-repo_url: https://github.com/klima-aero/template-repo
+site_name: targeted-saf
+repo_url: https://github.com/OB-KLIMA/targeted-saf-business-case
 
 theme:
   name: material

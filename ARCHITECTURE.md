@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the high-level architecture of `template-repo`.
+This document describes the high-level architecture of `targeted-saf`.
 Read it first to find your way around the code. It explains *where things are*
 and *why*, not *how* each function works: that belongs in docstrings.
 
@@ -8,19 +8,18 @@ Keep it short, and update it when you add, move or remove a top-level module.
 
 ## Bird's eye view
 
-TODO: replace with what the project does, its inputs and outputs, and the main
-flow. The template only has a command-line entry point that prints a greeting:
+A research project that builds the business case for the targeted SAF service. Notebooks in
+`notebooks/` carry the analysis; the reusable code they call lives in `src/targeted_saf/`.
 
 ```
-user ──> template-repo (CLI) ──> template_repo.cli.main() ──> stdout
+piaf-datalake (weather, Eurocontrol flights) ──> targeted_saf ──> notebooks ──> business case
+                                                  (pycontrails: contrail impact)
 ```
 
 ## Code map
 
 | Path                    | Role                                                       |
 | ----------------------- | ---------------------------------------------------------- |
-| `src/template_repo/`    | The installable package.                                   |
-| `src/template_repo/cli.py` | Entry point of the `template-repo` command.             |
-| `src/template_repo/config.py` | Settings, read from the environment and `.env`.      |
-
-TODO: add a row for each top-level module of the project.
+| `src/targeted_saf/`    | The installable package.                                   |
+| `src/targeted_saf/config.py` | Settings, read from the environment and `.env`.      |
+| `notebooks/`            | The analysis behind the business case.                     |

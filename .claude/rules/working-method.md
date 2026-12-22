@@ -17,19 +17,8 @@ Caution over speed; on trivial tasks, use judgment.
 - Mention unrelated dead code, don't delete it; remove only what your own change made unused.
 
 ## Verify
-<!-- [mode:production] -->
-- Test first, as the `tdd` skill describes; for a bug, a test that reproduces it. Docs,
-  config and CI need no test.
-- When a test fails, fix the code: don't edit expected values, loosen tolerances, skip,
-  `xfail` or special-case test inputs; if the test is wrong, say why first.
-<!-- [/mode] -->
 - For a multi-step task, state a short plan with a check per step.
-<!-- [mode:production] -->
-- Done means `make check` passes (same as CI); faster loop: `make test`, `make lint`.
-<!-- [/mode] -->
-<!-- [mode:research] -->
 - Done means `make check` passes (same as CI); faster loop: `make lint`.
-<!-- [/mode] -->
 
 ## Sub-agents and tokens
 - Spend as few tokens as the task allows; every line of context is paid for again on each

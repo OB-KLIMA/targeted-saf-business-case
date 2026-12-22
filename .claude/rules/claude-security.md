@@ -15,12 +15,7 @@ patterns are not read as permission.
   `-exec`).
 
 ## Ask first, every time
-<!-- [mode:production] -->
-- `git push`, `gh workflow run` or `make release` (a release), and anything touching remotes.
-<!-- [/mode] -->
-<!-- [mode:research] -->
 - `git push`, `gh workflow run`, and anything touching remotes.
-<!-- [/mode] -->
 - Installing packages (`uv add`, `uv sync`, `npm install`, `npx`, `brew`): typosquatting and
   install scripts.
 - Web fetches and searches.

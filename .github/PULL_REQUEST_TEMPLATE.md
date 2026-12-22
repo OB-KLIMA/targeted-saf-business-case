@@ -15,16 +15,7 @@ Closes #
 <!-- Every box can be ticked: each item is either done or does not apply. -->
 
 - [ ] The title follows Conventional Commits (`feat: ...`, `fix: ...`)
-<!-- [mode:production] -->
-- [ ] `CHANGELOG.md` has this PR's line under `[Unreleased]`, or nothing changes for the users
-<!-- [/mode] -->
-<!-- [mode:production] -->
-- [ ] Tests added or updated, or none needed (docs, config or CI only)
-- [ ] `make check` passes (pre-commit hooks, tests, security scan)
-<!-- [/mode] -->
-<!-- [mode:research] -->
 - [ ] `make check` passes (pre-commit hooks, security scan)
-<!-- [/mode] -->
 - [ ] Docs updated, or none affected (README, `ARCHITECTURE.md`, docstrings)
 - [ ] No secrets, credentials or personal data in the diff
 
