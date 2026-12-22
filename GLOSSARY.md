@@ -12,8 +12,7 @@ SAF allocated to contrail-prone flights rather than spread evenly across flights
 _Avoid_: Smart SAF, contrail SAF
 
 **Targeted SAF service**:
-Klima's service of receiving operators' flight plans, making the SAF allocation and reporting
-on it.
+Klima's service of receiving operators' flight plans and making the SAF allocation.
 
 **Operator**:
 A business-jet operator that submits flight plans to Klima and orders the fuel.
