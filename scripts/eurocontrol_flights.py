@@ -6,7 +6,8 @@ and logs their count per day, their aircraft types and destinations. For each da
 the actual trajectories through CoCiP (pycontrails) on ERA5, logs the energy forcing, its
 CO2 equivalent and the CO2 emitted per flight, and saves a map of the trajectories to
 ``plots/``. The results per flight of every day go to a single CSV in ``output/``, written
-again after each day.
+again after each day. Run again with the same arguments, the script skips the days already
+in that CSV, so a job stopped by its time limit resumes where it was.
 
 Run with ``uv run python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10``; the
 Slurm jobs of ``scripts/slurm/`` run it on the cluster. Needs the data lake's S3 credentials
@@ -18,7 +19,9 @@ Assumptions
   run and 10 degrees around, interpolated to pycontrails' default pressure levels (20,000
   to 50,000 ft), and the top-of-atmosphere radiation fluxes on a single level, over each
   day and the next one. The first run downloads it from the Copernicus Climate Data Store,
-  which takes long; pycontrails caches it for the next runs.
+  which takes long; pycontrails caches it, and the script deletes each date once no day
+  left in the run needs it: over long-haul flights, the area covers half the globe, some
+  8 GB a date.
 - Humidity: bias-corrected by histogram matching to IAGOS, in its version for ERA5
   reanalysis on model levels.
 - CoCiP: standard parameters, except a 5 min integration step (30 min by default).
@@ -360,10 +363,46 @@ def weather_area(points: pd.DataFrame) -> tuple[float, float, float, float]:
     )
 
 
+def weather_sources(
+    first: dt.datetime, last: dt.datetime, area: tuple[float, float, float, float]
+) -> tuple[RegionalERA5ModelLevel, ERA5]:
+    """Return the ERA5 sources of every hour of the dates from ``first`` to ``last``.
+
+    MARS returns every hour of every date asked, so the sources cover whole dates.
+
+    Parameters
+    ----------
+    first, last
+        The first and last dates, at 00:00 UTC.
+    area
+        North, west, south and east edges, in degrees, from `weather_area`.
+
+    Returns
+    -------
+    tuple[RegionalERA5ModelLevel, pycontrails.datalib.ecmwf.ERA5]
+        The model levels over ``area``, and the radiation fluxes.
+    """
+    # pycontrails caches by time only, so each area gets its own cache.
+    cachestore = DiskCacheStore(
+        cache_dir=DiskCacheStore().cache_dir + "/era5ml-" + "_".join(f"{edge:g}" for edge in area)
+    )
+    time_bounds = (first.replace(tzinfo=None), last.replace(tzinfo=None) + dt.timedelta(hours=23))
+    model_levels = RegionalERA5ModelLevel(
+        time=time_bounds,
+        variables=(*Cocip.met_variables, Cocip.optional_met_variables[1]),  # no geopotential
+        model_levels=MODEL_LEVELS,
+        area=area,
+        cachestore=cachestore,
+    )
+    return model_levels, ERA5(time=time_bounds, variables=Cocip.rad_variables)
+
+
 def read_weather(
     day: dt.datetime, area: tuple[float, float, float, float]
 ) -> tuple[MetDataset, MetDataset]:
-    """Read ERA5 on model levels over an area, and the radiation fluxes, for a day.
+    """Read ERA5 for the flights of a day: the day and the next one.
+
+    The next day holds the contrails up to CoCiP's ``max_age`` (20 h).
 
     Parameters
     ----------
@@ -377,24 +416,28 @@ def read_weather(
     tuple[pycontrails.MetDataset, pycontrails.MetDataset]
         The weather on pressure levels, and the top-of-atmosphere radiation fluxes.
     """
-    # pycontrails caches by time only, so each area gets its own cache.
-    cachestore = DiskCacheStore(
-        cache_dir=DiskCacheStore().cache_dir + "/era5ml-" + "_".join(f"{edge:g}" for edge in area)
-    )
-    # MARS returns every hour of every date asked: the day of the flights and the next one,
-    # to 23:00, for contrails up to CoCiP's max_age (20 h).
-    naive_day = day.replace(tzinfo=None)
-    time_bounds = (naive_day, naive_day + dt.timedelta(days=1, hours=23))
-    met = RegionalERA5ModelLevel(
-        time=time_bounds,
-        variables=(*Cocip.met_variables, Cocip.optional_met_variables[1]),  # no geopotential
-        model_levels=MODEL_LEVELS,
-        area=area,
-        cachestore=cachestore,
-    ).open_metdataset()
-    rad = ERA5(time=time_bounds, variables=Cocip.rad_variables).open_metdataset()
+    model_levels, radiation = weather_sources(day, day + dt.timedelta(days=1), area)
+    met = model_levels.open_metdataset()
+    rad = radiation.open_metdataset()
     LOG.info("ERA5 over %s (N, W, S, E): %s", area, dict(met.data.sizes))
     return met, rad
+
+
+def drop_weather(date: dt.datetime, area: tuple[float, float, float, float]) -> None:
+    """Delete the cached ERA5 of a date, once no day left in the run needs it.
+
+    A run over long-haul flights covers half the globe: some 8 GB a date.
+
+    Parameters
+    ----------
+    date
+        The date, at 00:00 UTC.
+    area
+        North, west, south and east edges, in degrees, from `weather_area`.
+    """
+    for source in weather_sources(date, date, area):
+        for time in source.timesteps:
+            Path(source.create_cachepath(time)).unlink(missing_ok=True)
 
 
 def contrail_impact(
@@ -581,6 +624,52 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def process_day(
+    day: dt.datetime,
+    flights: pd.DataFrame,
+    points: pd.DataFrame,
+    area: tuple[float, float, float, float],
+    performance: PSFlight,
+    impacts: list[pd.DataFrame],
+    csv_path: Path,
+) -> None:
+    """Estimate the contrail impact of a day's flights, map them and save the run's CSV.
+
+    Parameters
+    ----------
+    day
+        The day, at 00:00 UTC.
+    flights, points
+        The departures of the run and their trajectory points.
+    area
+        The area of the weather, from `weather_area`.
+    performance
+        The aircraft performance model, with ``PS_PROXY`` among its synonyms.
+    impacts
+        The results of the days done, to which the day's are appended.
+    csv_path
+        The CSV of the run, written again with the day's results.
+    """
+    departure = flights["filed_off_block_time"]
+    day_flights = flights[(departure >= day) & (departure < day + dt.timedelta(days=1))]
+    fleet = build_fleet(day_flights, points, performance)
+    if not fleet:
+        LOG.info("%s: no flight through CoCiP", f"{day:%Y-%m-%d}")
+        return
+    met, rad = read_weather(day, area)
+    impact = contrail_impact(fleet, met, rad, performance, day_flights)
+    # Closed, so that deleting the cached files frees their space.
+    met.data.close()
+    rad.data.close()
+    log_impact(impact, f"{day:%Y-%m-%d}")
+    day_points = points[points["ectrl_id"].isin(day_flights["ectrl_id"])]
+    LOG.info("Map saved to %s", plot_trajectories(day_points, impact, day))
+    impacts.append(impact.assign(day=f"{day:%Y-%m-%d}"))
+    # Saved after each day, so that a failure keeps the days done.
+    save_impact(pd.concat(impacts, ignore_index=True), csv_path)
+    LOG.info("Results of the days done saved to %s", csv_path)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Summarise the departures, then estimate the contrail impact of each day's flights.
 
@@ -603,24 +692,18 @@ def main(argv: list[str] | None = None) -> None:
     performance = PSFlight()
     performance.synonym_dict.update(PS_PROXY)
 
-    impacts = []
+    # A job stopped by its time limit is submitted again: the days in the CSV are kept.
+    impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
+    days_done = set(impacts[0]["day"]) if impacts else set()
     for offset in range(args.days):
         day = start + dt.timedelta(days=offset)
-        departure = flights["filed_off_block_time"]
-        day_flights = flights[(departure >= day) & (departure < day + dt.timedelta(days=1))]
-        fleet = build_fleet(day_flights, points, performance)
-        if not fleet:
-            LOG.info("%s: no flight through CoCiP", f"{day:%Y-%m-%d}")
-            continue
-        met, rad = read_weather(day, area)
-        impact = contrail_impact(fleet, met, rad, performance, day_flights)
-        log_impact(impact, f"{day:%Y-%m-%d}")
-        day_points = points[points["ectrl_id"].isin(day_flights["ectrl_id"])]
-        LOG.info("Map saved to %s", plot_trajectories(day_points, impact, day))
-        impacts.append(impact.assign(day=f"{day:%Y-%m-%d}"))
-        # Saved after each day, so that a failure keeps the days done.
-        save_impact(pd.concat(impacts, ignore_index=True), csv_path)
-        LOG.info("Results of the days done saved to %s", csv_path)
+        if f"{day:%Y-%m-%d}" in days_done:
+            LOG.info("%s: already in %s", f"{day:%Y-%m-%d}", csv_path)
+        else:
+            process_day(day, flights, points, area, performance, impacts, csv_path)
+        # The next day needs this day's next date only.
+        drop_weather(day, area)
+    drop_weather(end, area)
 
     if impacts:
         log_impact(
