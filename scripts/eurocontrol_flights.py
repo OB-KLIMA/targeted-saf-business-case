@@ -23,9 +23,9 @@ Assumptions
   to 50,000 ft), and the top-of-atmosphere radiation fluxes on a single level, over each
   day and the next one. The first run downloads it from ARCO-ERA5, the reanalysis
   regridded to 0.25 degrees on Google Cloud Storage, or from the Copernicus Climate Data
-  Store, which takes longer; pycontrails caches it, and the script deletes each date once no
-  day left in the run needs it: over long-haul flights, the area covers half the globe,
-  some 8 GB a date.
+  Store, which takes longer; pycontrails caches it. With ``--drop-weather``, the script
+  deletes each date once no day left in the run needs it: over long-haul flights, the area
+  covers half the globe, some 8 GB a date.
 - Humidity: bias-corrected by histogram matching to IAGOS, in its version for ERA5
   reanalysis on model levels.
 - CoCiP: standard parameters, except a 5 min integration step (30 min by default).
@@ -692,8 +692,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     Returns
     -------
     argparse.Namespace
-        ``start``, the first day (UTC), ``days``, the number of days, and ``weather``,
-        where ERA5 comes from.
+        ``start``, the first day (UTC), ``days``, the number of days, ``weather``, where
+        ERA5 comes from, and ``drop_weather``, whether to delete the cached ERA5.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
@@ -709,6 +709,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=list(Weather),
         default=Weather.ARCO,
         help="where ERA5 comes from: Google's ARCO-ERA5 or the Copernicus CDS (default: arco)",
+    )
+    parser.add_argument(
+        "--drop-weather",
+        action="store_true",
+        help="delete each date of cached ERA5 once no day left in the run needs it",
     )
     args = parser.parse_args(argv)
     if args.days < 1:
@@ -806,9 +811,11 @@ def main(argv: list[str] | None = None) -> None:
             LOG.info("%s: already in %s", f"{day:%Y-%m-%d}", csv_path)
         else:
             process_day(day, flights, points, area, args.weather, performance, impacts, csv_path)
-        # The next day needs this day's next date only.
-        drop_weather(day, area, args.weather)
-    drop_weather(end, area, args.weather)
+        if args.drop_weather:
+            # The next day needs this day's next date only.
+            drop_weather(day, area, args.weather)
+    if args.drop_weather:
+        drop_weather(end, area, args.weather)
 
     if impacts:
         log_impact(
