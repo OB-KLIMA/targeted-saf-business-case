@@ -10,8 +10,8 @@ again after each day. Run again with the same arguments, the script skips the da
 in that CSV, so a job stopped by its time limit resumes where it was.
 
 Run with ``uv run python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10``; the
-Slurm jobs of ``scripts/slurm/`` run it on the cluster. ``--weather arco`` reads ERA5 from
-Google's ARCO-ERA5 rather than the Copernicus Climate Data Store. Needs the data lake's S3
+Slurm jobs of ``scripts/slurm/`` run it on the cluster. ``--weather cds`` reads ERA5 from
+the Copernicus Climate Data Store rather than Google's ARCO-ERA5. Needs the data lake's S3
 credentials, and for the CDS ``CDSAPI_URL`` and ``CDSAPI_KEY``, in ``.env`` (see
 ``.env.example``).
 
@@ -20,9 +20,9 @@ Assumptions
 - Weather: ERA5 reanalysis on model levels, cut to the area of all the trajectories of the
   run and 10 degrees around, interpolated to pycontrails' default pressure levels (20,000
   to 50,000 ft), and the top-of-atmosphere radiation fluxes on a single level, over each
-  day and the next one. The first run downloads it from the Copernicus Climate Data Store,
-  which takes long, or from ARCO-ERA5, the same reanalysis regridded to 0.25 degrees on
-  Google Cloud Storage; pycontrails caches it, and the script deletes each date once no
+  day and the next one. The first run downloads it from ARCO-ERA5, the reanalysis
+  regridded to 0.25 degrees on Google Cloud Storage, or from the Copernicus Climate Data
+  Store, which takes longer; pycontrails caches it, and the script deletes each date once no
   day left in the run needs it: over long-haul flights, the area covers half the globe,
   some 8 GB a date.
 - Humidity: bias-corrected by histogram matching to IAGOS, in its version for ERA5
@@ -686,8 +686,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--weather",
         type=Weather,
         choices=list(Weather),
-        default=Weather.CDS,
-        help="where ERA5 comes from: the Copernicus CDS or Google's ARCO-ERA5 (default: cds)",
+        default=Weather.ARCO,
+        help="where ERA5 comes from: Google's ARCO-ERA5 or the Copernicus CDS (default: arco)",
     )
     args = parser.parse_args(argv)
     if args.days < 1:
