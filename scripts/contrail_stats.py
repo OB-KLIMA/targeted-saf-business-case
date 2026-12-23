@@ -1,0 +1,545 @@
+"""Basic statistics of a run of ``eurocontrol_flights.py``: contrail impact on Jet A-1 and SAF.
+
+Reads the CSV of a run (1-10 January 2025 by default), logs the totals per fuel, per day
+and per aircraft type, and how concentrated the contrail impact is on a few flights, and
+saves four figures to ``plots/``: the contrail CO2e per day and fuel, the share of the
+impact by share of flights, the SAF reduction of each flight's contrail CO2e against that of
+its nvPM number in cruise, and the contrail benefit of 50 % SAF by SAF allocated, best
+flights first.
+
+The benefit of a 50 % SAF blend to a flight is the contrail CO2e it saves against Jet A-1;
+the SAF it takes is half the blend burnt, from the CO2 emitted and the CO2 per kg of fuel,
+which pycontrails keeps that of Jet A-1. The benefit leaves out the life-cycle CO2 saving of
+SAF.
+
+Run with ``uv run python scripts/contrail_stats.py`` or with the path of another CSV.
+"""
+
+import argparse
+import logging
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from pycontrails import JetA
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_CSV = ROOT / "output" / "contrail_impact_LFPB_20250101_10d.csv"
+PLOTS = ROOT / "plots"
+PLOT_DPI = 150
+
+# Fuels of the run: label, tag of their columns, colour (sequential blue, light to dark with
+# the SAF share).
+FUELS = (
+    ("Jet A-1", "", "#84b9f3"),
+    ("50 % SAF", " saf50", "#257de0"),
+    ("100 % SAF", " saf100", "#0f4a96"),
+)
+INK = "#191919"
+INK_SECONDARY = "#666666"
+GRID = "#e7e7e7"
+AXIS = "#c2c2c2"
+
+PERCENT = 100
+TOP_SHARES = (0.01, 0.05, 0.10)  # shares of the flights whose share of the impact is logged
+TOP_TYPES = 10
+# Flights below this contrail CO2e on Jet A-1 are left out of the reduction scatter: their
+# relative changes are noise.
+MIN_CO2E_T = 1.0
+MARKER_SIZE = 64  # points squared, about 8 px
+
+SAF50 = " saf50"  # tag of the columns of the 50 % blend
+SAF50_SHARE = 0.5
+EI_CO2 = JetA().ei_co2  # kg CO2 per kg of fuel, the same for SAF in pycontrails
+NEGLIGIBLE_T = 0.01  # contrail CO2e changes below this count as none
+TOP_FLIGHTS = 15  # flights of largest benefit, and of largest loss, logged
+MARKED_SHARE = 0.95  # share of the gains marked on the targeting curve
+SAF_USAGE_SHARE = 0.05  # SAF share of all the fuel burnt, drawn on the targeting curve
+
+LOG = logging.getLogger(__name__)
+
+
+def read_impact(path: Path) -> pd.DataFrame:
+    """Read the CSV of a run and check it holds every fuel.
+
+    Parameters
+    ----------
+    path
+        The CSV written by ``eurocontrol_flights.py``.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per flight.
+
+    Raises
+    ------
+    ValueError
+        If a column of a fuel is missing, as in a CSV of a run without SAF.
+    """
+    impact = pd.read_csv(path)
+    missing = [f"co2e{tag} (t)" for _, tag, _ in FUELS if f"co2e{tag} (t)" not in impact]
+    if missing:
+        msg = f"{path} lacks the columns {missing}: is it from a run with SAF?"
+        raise ValueError(msg)
+    return impact
+
+
+def fuel_totals(impact: pd.DataFrame) -> pd.DataFrame:
+    """Return, per fuel, the flights with contrails, the CO2 and the contrail CO2e.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per fuel, with the change of the contrail CO2e from Jet A-1 in percent.
+    """
+    totals = pd.DataFrame(
+        {
+            label: {
+                "contrail flights": (impact[f"ef{tag} (J)"] != 0).sum(),
+                "co2 (t)": impact[f"co2{tag} (t)"].sum(),
+                "co2e (t)": impact[f"co2e{tag} (t)"].sum(),
+            }
+            for label, tag, _ in FUELS
+        }
+    ).T.astype({"contrail flights": int})
+    totals["co2e change (%)"] = PERCENT * (totals["co2e (t)"] / totals["co2e (t)"].iloc[0] - 1)
+    return totals
+
+
+def daily_totals(impact: pd.DataFrame) -> pd.DataFrame:
+    """Return, per day, the flights, those with contrails, and the contrail CO2e per fuel.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per day.
+    """
+    by_day = impact.groupby("day")
+    return pd.DataFrame(
+        {
+            "flights": by_day.size(),
+            "contrail flights": by_day["ef (J)"].apply(lambda ef: (ef != 0).sum()),
+            "co2 (t)": by_day["co2 (t)"].sum(),
+            **{f"co2e {label} (t)": by_day[f"co2e{tag} (t)"].sum() for label, tag, _ in FUELS},
+        }
+    )
+
+
+def type_totals(impact: pd.DataFrame) -> pd.DataFrame:
+    """Return, per aircraft type, the flights, the CO2 and the contrail CO2e per fuel.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per type, the largest contrail CO2e on Jet A-1 first.
+    """
+    by_type = impact.groupby("ac_type")
+    totals = pd.DataFrame(
+        {
+            "proxy": by_type["ps_type"].first(),
+            "flights": by_type.size(),
+            "contrail flights": by_type["ef (J)"].apply(lambda ef: (ef != 0).sum()),
+            "co2 (t)": by_type["co2 (t)"].sum(),
+            "nvpm_ei_n cruise (kg-1)": by_type["nvpm_ei_n cruise (kg-1)"].mean(),
+            **{f"co2e {label} (t)": by_type[f"co2e{tag} (t)"].sum() for label, tag, _ in FUELS},
+        }
+    )
+    totals["co2e change 100 % SAF (%)"] = PERCENT * (
+        totals["co2e 100 % SAF (t)"] / totals["co2e Jet A-1 (t)"] - 1
+    )
+    return totals.sort_values("co2e Jet A-1 (t)", ascending=False)
+
+
+def impact_shares(co2e: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """Return the cumulative shares of flights and of warming, the largest warming first.
+
+    Only warming counts: cooling flights would bring the curve back down.
+
+    Parameters
+    ----------
+    co2e
+        The contrail CO2e per flight.
+
+    Returns
+    -------
+    tuple[numpy.ndarray, numpy.ndarray]
+        The share of the flights and the share of the warming they make, both from 0 to 1.
+    """
+    warming = np.sort(co2e.clip(lower=0).to_numpy())[::-1]
+    flights = np.arange(len(warming) + 1) / len(warming)
+    shares = np.concatenate([[0.0], np.cumsum(warming) / warming.sum()])
+    return flights, shares
+
+
+def saf50_benefit(impact: pd.DataFrame) -> pd.DataFrame:
+    """Return the contrail benefit of a 50 % SAF blend to each flight.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per flight: the contrail CO2e on Jet A-1 and on the blend, the benefit, in
+        tonnes and in percent of the Jet A-1 impact, the SAF burnt, the benefit per tonne of
+        SAF, and the change of the nvPM number in cruise; the largest benefit first.
+    """
+    saf_t = SAF50_SHARE * impact[f"co2{SAF50} (t)"] / EI_CO2
+    benefit = impact["co2e (t)"] - impact[f"co2e{SAF50} (t)"]
+    flights = pd.DataFrame(
+        {
+            "day": impact["day"],
+            "ac_type": impact["ac_type"],
+            "ades": impact["ades"],
+            "co2e (t)": impact["co2e (t)"],
+            "co2e saf50 (t)": impact[f"co2e{SAF50} (t)"],
+            "benefit (t)": benefit,
+            # Of the size of the Jet A-1 impact, so that a loss is negative for a cooling
+            # flight too; undefined for flights without contrails on Jet A-1.
+            "benefit (%)": PERCENT
+            * benefit
+            / impact["co2e (t)"].abs().where(impact["co2e (t)"] != 0),
+            "saf (t)": saf_t,
+            "benefit per saf (t/t)": benefit / saf_t.where(saf_t > 0),
+            "nvpm_ei_n change (%)": PERCENT
+            * (impact[f"nvpm_ei_n cruise{SAF50} (kg-1)"] / impact["nvpm_ei_n cruise (kg-1)"] - 1),
+        }
+    )
+    return flights.sort_values("benefit (t)", ascending=False, ignore_index=True)
+
+
+def log_benefit(flights: pd.DataFrame) -> None:
+    """Log the diagnostics of the benefit of a 50 % SAF blend, flight by flight.
+
+    Parameters
+    ----------
+    flights
+        A row per flight, from `saf50_benefit`.
+    """
+    benefit = flights["benefit (t)"]
+    gain, loss = benefit > NEGLIGIBLE_T, benefit < -NEGLIGIBLE_T
+    total, saf = benefit.sum(), flights["saf (t)"].sum()
+    LOG.info(
+        "50 %% SAF on every flight: %.2f t CO2e of contrails saved with %.1f t SAF, "
+        "%.2f t CO2e per t SAF. Flights: %d gain, %d lose, %d unchanged (within %g t). "
+        "Gains %.2f t, losses %.2f t.",
+        total,
+        saf,
+        total / saf,
+        gain.sum(),
+        loss.sum(),
+        len(flights) - gain.sum() - loss.sum(),
+        NEGLIGIBLE_T,
+        benefit[gain].sum(),
+        benefit[loss].sum(),
+    )
+    # Best flights first by benefit per tonne of SAF, as a targeted service would choose.
+    ranked = flights.sort_values("benefit per saf (t/t)", ascending=False)
+    for top in TOP_SHARES:
+        best = ranked.head(round(top * len(ranked)))
+        LOG.info(
+            "Best %g %% of the flights (%d): %.0f %% of the benefit with %.1f %% of the SAF, "
+            "%.2f t CO2e per t SAF",
+            PERCENT * top,
+            len(best),
+            PERCENT * best["benefit (t)"].sum() / total,
+            PERCENT * best["saf (t)"].sum() / saf,
+            best["benefit (t)"].sum() / best["saf (t)"].sum(),
+        )
+    described = flights.loc[gain | loss, ["benefit (t)", "benefit (%)", "benefit per saf (t/t)"]]
+    LOG.info("Flights whose contrails change\n%s\n", described.describe().round(2).to_string())
+    LOG.info("Largest benefits\n%s\n", flights.head(TOP_FLIGHTS).round(2).to_string(index=False))
+    LOG.info(
+        "Largest losses\n%s\n",
+        flights[loss].tail(TOP_FLIGHTS).iloc[::-1].round(2).to_string(index=False),
+    )
+    by_type = flights.groupby("ac_type")[["co2e (t)", "benefit (t)", "saf (t)"]].sum()
+    by_type["benefit (%)"] = PERCENT * by_type["benefit (t)"] / by_type["co2e (t)"]
+    by_type["benefit per saf (t/t)"] = by_type["benefit (t)"] / by_type["saf (t)"]
+    LOG.info(
+        "Benefit per aircraft type, top %d\n%s\n",
+        TOP_TYPES,
+        by_type.sort_values("benefit (t)", ascending=False).head(TOP_TYPES).round(2).to_string(),
+    )
+
+
+def style_axes(ax: plt.Axes) -> None:
+    """Make the grid and axes recessive."""
+    ax.grid(axis="y", color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    for side in ("left", "bottom"):
+        ax.spines[side].set_color(AXIS)
+    ax.tick_params(colors=INK_SECONDARY, labelsize="small")
+
+
+def save(fig: plt.Figure, name: str) -> Path:
+    """Save a figure to ``PLOTS`` and close it.
+
+    Parameters
+    ----------
+    fig
+        The figure.
+    name
+        The file name, without extension.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    PLOTS.mkdir(exist_ok=True)
+    path = PLOTS / f"{name}.png"
+    fig.savefig(path, dpi=PLOT_DPI)
+    plt.close(fig)
+    return path
+
+
+def plot_daily(days: pd.DataFrame, stem: str) -> Path:
+    """Plot the contrail CO2e per day and fuel, on a log scale: days differ a hundredfold.
+
+    Parameters
+    ----------
+    days
+        A row per day, from `daily_totals`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    fig, ax = plt.subplots(figsize=(9, 5), layout="constrained")
+    positions = np.arange(len(days))
+    for label, _, colour in FUELS:
+        values = days[f"co2e {label} (t)"]
+        ax.plot(
+            positions, values, color=colour, linewidth=2, marker="o", markersize=8, label=label
+        )
+    ax.set_xticks(positions, pd.to_datetime(days.index).strftime("%d %b"))
+    ax.set_yscale("log")
+    ax.set_ylabel("Contrail CO2e (t, log scale)", color=INK_SECONDARY)
+    ax.set_title("Contrail CO2e per day and fuel", color=INK, loc="left")
+    ax.legend(frameon=False, labelcolor=INK, fontsize="small")
+    style_axes(ax)
+    return save(fig, f"{stem}_daily")
+
+
+def plot_concentration(impact: pd.DataFrame, stem: str) -> Path:
+    """Plot the share of the contrail warming by share of the flights, on Jet A-1.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    flights, shares = impact_shares(impact["co2e (t)"])
+    fig, ax = plt.subplots(figsize=(6, 5), layout="constrained")
+    ax.plot(PERCENT * flights, PERCENT * shares, color=FUELS[0][2], linewidth=2)
+    ax.plot([0, PERCENT], [0, PERCENT], color=AXIS, linewidth=1, linestyle="--")
+    ax.text(55, 45, "equal shares", color=INK_SECONDARY, fontsize="small", rotation=38)
+    ax.set_xlabel("Flights, largest contrail warming first (%)", color=INK_SECONDARY)
+    ax.set_ylabel("Share of the contrail warming (%)", color=INK_SECONDARY)
+    ax.set_title(f"{len(impact)} flights on Jet A-1", color=INK, loc="left")
+    ax.set_xlim(0, PERCENT)
+    ax.set_ylim(0, PERCENT + 2)
+    style_axes(ax)
+    return save(fig, f"{stem}_concentration")
+
+
+def plot_reduction(impact: pd.DataFrame, stem: str) -> Path:
+    """Plot each flight's contrail CO2e change against its cruise nvPM number change.
+
+    For 100 % SAF against Jet A-1, flights of at least ``MIN_CO2E_T`` of contrail CO2e.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    flights = impact[impact["co2e (t)"] >= MIN_CO2E_T]
+    nvpm = PERCENT * (
+        flights["nvpm_ei_n cruise saf100 (kg-1)"] / flights["nvpm_ei_n cruise (kg-1)"] - 1
+    )
+    co2e = PERCENT * (flights["co2e saf100 (t)"] / flights["co2e (t)"] - 1)
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    ax.axhline(0, color=AXIS, linewidth=1)
+    ax.scatter(nvpm, co2e, s=MARKER_SIZE, color=FUELS[2][2], edgecolor="white", linewidth=1)
+    ax.set_xlabel("Change of the nvPM number in cruise (%)", color=INK_SECONDARY)
+    ax.set_ylabel("Change of the contrail CO2e (%)", color=INK_SECONDARY)
+    ax.set_title(
+        f"100 % SAF against Jet A-1, {len(flights)} flights of at least {MIN_CO2E_T:g} t CO2e",
+        color=INK,
+        loc="left",
+    )
+    style_axes(ax)
+    return save(fig, f"{stem}_saf_reduction")
+
+
+def plot_targeting(flights: pd.DataFrame, stem: str) -> Path:
+    """Plot the cumulative contrail benefit of 50 % SAF by SAF allocated, best flights first.
+
+    Flights are ranked by benefit per tonne of SAF; those that lose bring the curve down at
+    the end. A vertical line marks the SAF making ``SAF_USAGE_SHARE`` of all the fuel burnt.
+
+    Parameters
+    ----------
+    flights
+        A row per flight, from `saf50_benefit`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    ranked = flights.sort_values("benefit per saf (t/t)", ascending=False)
+    saf = np.concatenate([[0.0], ranked["saf (t)"].cumsum().to_numpy()])
+    benefit = np.concatenate([[0.0], ranked["benefit (t)"].cumsum().to_numpy()])
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    ax.plot(saf, benefit, color=FUELS[1][2], linewidth=2)
+    # The curve flattens long before its end: flights whose contrails barely change.
+    mark = np.argmax(benefit >= MARKED_SHARE * benefit.max())
+    ax.scatter(saf[mark], benefit[mark], s=MARKER_SIZE, color=FUELS[1][2], edgecolor="white")
+    ax.annotate(
+        f"{PERCENT * MARKED_SHARE:.0f} % of the gains: {benefit[mark]:.0f} t CO2e "
+        f"with {saf[mark]:.0f} t SAF",
+        (saf[mark], benefit[mark]),
+        xytext=(10, -16),
+        textcoords="offset points",
+        color=INK_SECONDARY,
+        fontsize="small",
+    )
+    usage = SAF_USAGE_SHARE * saf[-1] / SAF50_SHARE
+    ax.axvline(usage, color=INK_SECONDARY, linewidth=1, linestyle="--")
+    ax.annotate(
+        f"SAF {PERCENT * SAF_USAGE_SHARE:g} % of all fuel: {usage:.0f} t SAF, "
+        f"{np.interp(usage, saf, benefit):.0f} t CO2e saved",
+        (usage, 0),
+        xytext=(6, 10),
+        textcoords="offset points",
+        color=INK_SECONDARY,
+        fontsize="small",
+    )
+    ax.set_xlabel("SAF allocated, best flights first (t)", color=INK_SECONDARY)
+    ax.set_ylabel("Contrail CO2e saved (t)", color=INK_SECONDARY)
+    ax.set_title(
+        f"50 % SAF blend, {len(flights)} flights ranked by benefit per tonne of SAF",
+        color=INK,
+        loc="left",
+    )
+    ax.set_xlim(0, saf[-1])
+    ax.set_ylim(0, None)
+    style_axes(ax)
+    return save(fig, f"{stem}_saf50_targeting")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parse the command line.
+
+    Parameters
+    ----------
+    argv
+        The arguments; those of the command line by default.
+
+    Returns
+    -------
+    argparse.Namespace
+        ``csv``, the CSV of the run.
+    """
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument(
+        "csv",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_CSV,
+        help=f"CSV of a run (default: {DEFAULT_CSV.relative_to(ROOT)})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Log the statistics of a run and save its figures.
+
+    Parameters
+    ----------
+    argv
+        The arguments; those of the command line by default.
+    """
+    args = parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    impact = read_impact(args.csv)
+    stem = args.csv.stem
+    days = daily_totals(impact)
+    LOG.info(
+        "%s: %d flights over %d days, %d with persistent contrails",
+        args.csv.name,
+        len(impact),
+        len(days),
+        (impact["ef (J)"] != 0).sum(),
+    )
+    LOG.info("Totals per fuel\n%s\n", fuel_totals(impact).round(2).to_string())
+    LOG.info("Per day\n%s\n", days.round(2).to_string())
+    LOG.info(
+        "Per aircraft type, top %d\n%s\n",
+        TOP_TYPES,
+        type_totals(impact).head(TOP_TYPES).to_string(float_format="{:.3g}".format),
+    )
+    flights, shares = impact_shares(impact["co2e (t)"])
+    for top in TOP_SHARES:
+        LOG.info(
+            "Top %g %% of the flights (%d): %.0f %% of the contrail warming on Jet A-1",
+            PERCENT * top,
+            round(top * len(impact)),
+            PERCENT * np.interp(top, flights, shares),
+        )
+    benefit = saf50_benefit(impact)
+    log_benefit(benefit)
+    for path in (
+        plot_daily(days, stem),
+        plot_concentration(impact, stem),
+        plot_reduction(impact, stem),
+        plot_targeting(benefit, stem),
+    ):
+        LOG.info("Figure saved to %s", path)
+
+
+if __name__ == "__main__":
+    main()
