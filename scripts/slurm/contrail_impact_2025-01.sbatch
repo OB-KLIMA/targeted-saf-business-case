@@ -13,4 +13,4 @@
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR}"
-uv run --frozen python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10
+uv run --frozen python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10 --drop-weather
