@@ -36,7 +36,8 @@ Assumptions
   (``E135``, 20 t). Light jets are then heavier than they are, which overstates their fuel
   burn. The emissions keep the engines of the actual type. Types without a proxy are left
   out.
-- Trajectories are resampled to a point a minute, as pycontrails expects.
+- Trajectories are resampled to a point a minute, as pycontrails expects; of points at the
+  same time, the first is kept.
 - SAF: pycontrails' blend with Jet A-1, of more hydrogen and energy per kg, so more water
   vapour, fewer soot particles and less fuel burnt. Its CO2 per kg of fuel is that of Jet
   A-1: the CO2 columns count the CO2 out of the engine, not the life-cycle saving of SAF.
@@ -382,6 +383,8 @@ def build_fleet(
             altitude_ft=FT_PER_FLIGHT_LEVEL * track["flight_level"].to_numpy(),
             time=track["time_over"].dt.tz_localize(None).to_numpy(),
             attrs={"flight_id": int(ectrl_id), "aircraft_type": ac_type},
+            # A few trajectories repeat a time, which resampling refuses: the first point stays.
+            drop_duplicated_times=True,
         )
         fleet.append(flight.resample_and_fill("1min"))
     LOG.info(
