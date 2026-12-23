@@ -10,8 +10,10 @@ again after each day. Run again with the same arguments, the script skips the da
 in that CSV, so a job stopped by its time limit resumes where it was.
 
 Run with ``uv run python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10``; the
-Slurm jobs of ``scripts/slurm/`` run it on the cluster. Needs the data lake's S3 credentials
-and ``CDSAPI_URL`` and ``CDSAPI_KEY`` in ``.env`` (see ``.env.example``).
+Slurm jobs of ``scripts/slurm/`` run it on the cluster. ``--weather arco`` reads ERA5 from
+Google's ARCO-ERA5 rather than the Copernicus Climate Data Store. Needs the data lake's S3
+credentials, and for the CDS ``CDSAPI_URL`` and ``CDSAPI_KEY``, in ``.env`` (see
+``.env.example``).
 
 Assumptions
 -----------
@@ -19,9 +21,10 @@ Assumptions
   run and 10 degrees around, interpolated to pycontrails' default pressure levels (20,000
   to 50,000 ft), and the top-of-atmosphere radiation fluxes on a single level, over each
   day and the next one. The first run downloads it from the Copernicus Climate Data Store,
-  which takes long; pycontrails caches it, and the script deletes each date once no day
-  left in the run needs it: over long-haul flights, the area covers half the globe, some
-  8 GB a date.
+  which takes long, or from ARCO-ERA5, the same reanalysis regridded to 0.25 degrees on
+  Google Cloud Storage; pycontrails caches it, and the script deletes each date once no
+  day left in the run needs it: over long-haul flights, the area covers half the globe,
+  some 8 GB a date.
 - Humidity: bias-corrected by histogram matching to IAGOS, in its version for ERA5
   reanalysis on model levels.
 - CoCiP: standard parameters, except a 5 min integration step (30 min by default).
@@ -41,8 +44,9 @@ Assumptions
 import argparse
 import datetime as dt
 import logging
+from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
@@ -52,11 +56,16 @@ from dotenv import load_dotenv
 from piaf_datalake.client import traffic
 from pycontrails import Flight, MetDataset
 from pycontrails.core.cache import DiskCacheStore
-from pycontrails.datalib.ecmwf import ERA5, ERA5ModelLevel
+from pycontrails.datalib.ecmwf import ERA5, ERA5ARCO, ERA5ModelLevel
+from pycontrails.datalib.ecmwf.arco_era5 import open_arco_era5_model_level_data
 from pycontrails.models.cocip import Cocip
 from pycontrails.models.humidity_scaling import HistogramMatching
 from pycontrails.models.ps_model import PSFlight
 from pycontrails.physics import constants, jet
+
+
+if TYPE_CHECKING:
+    from pycontrails.datalib.ecmwf.common import ECMWFAPI
 
 
 AIRPORT = "LFPB"  # Paris-Le Bourget
@@ -105,6 +114,13 @@ PLOT_DPI = 150
 OUTPUT = Path(__file__).resolve().parents[1] / "output"
 
 LOG = logging.getLogger(__name__)
+
+
+class Weather(StrEnum):
+    """Where ERA5 comes from."""
+
+    CDS = "cds"  # Copernicus Climate Data Store
+    ARCO = "arco"  # Google's analysis-ready, cloud-optimised ERA5
 
 
 class RegionalERA5ModelLevel(ERA5ModelLevel):
@@ -160,6 +176,32 @@ class RegionalERA5ModelLevel(ERA5ModelLevel):
                 raise
 
         self.cds.retrieve = retrieve_or_log
+
+
+class RegionalERA5ARCO(ERA5ARCO):
+    """ARCO-ERA5 on pressure levels, cached over an area.
+
+    ARCO-ERA5 is read globally, but only ``area`` is kept on disk, as with the CDS.
+
+    Parameters
+    ----------
+    *args, **kwargs
+        Those of `ERA5ARCO`.
+    area
+        North, west, south and east edges, in degrees.
+    """
+
+    def __init__(self, *args: Any, area: tuple[float, float, float, float], **kwargs: Any) -> None:
+        self.area = area
+        super().__init__(*args, **kwargs)
+
+    def download_dataset(self, times: list[dt.datetime]) -> None:
+        """Interpolate ``times`` to the pressure levels and cache them over ``area``."""
+        if not times:
+            return
+        north, west, south, east = self.area
+        ds = open_arco_era5_model_level_data(times, self.variables, self.pressure_levels)
+        self.cache_dataset(ds.sel(longitude=slice(west, east), latitude=slice(south, north)))
 
 
 def read_departures(start: dt.datetime, end: dt.datetime) -> pd.DataFrame:
@@ -364,8 +406,11 @@ def weather_area(points: pd.DataFrame) -> tuple[float, float, float, float]:
 
 
 def weather_sources(
-    first: dt.datetime, last: dt.datetime, area: tuple[float, float, float, float]
-) -> tuple[RegionalERA5ModelLevel, ERA5]:
+    first: dt.datetime,
+    last: dt.datetime,
+    area: tuple[float, float, float, float],
+    weather: Weather,
+) -> tuple[ECMWFAPI, ECMWFAPI]:
     """Return the ERA5 sources of every hour of the dates from ``first`` to ``last``.
 
     MARS returns every hour of every date asked, so the sources cover whole dates.
@@ -376,20 +421,32 @@ def weather_sources(
         The first and last dates, at 00:00 UTC.
     area
         North, west, south and east edges, in degrees, from `weather_area`.
+    weather
+        Where ERA5 comes from.
 
     Returns
     -------
-    tuple[RegionalERA5ModelLevel, pycontrails.datalib.ecmwf.ERA5]
-        The model levels over ``area``, and the radiation fluxes.
+    tuple[pycontrails.datalib.ecmwf.common.ECMWFAPI, pycontrails.datalib.ecmwf.common.ECMWFAPI]
+        The model levels interpolated to pressure levels over ``area``, and the radiation
+        fluxes.
     """
-    # pycontrails caches by time only, so each area gets its own cache.
+    # pycontrails caches by time only, so each source and area gets its own cache.
     cachestore = DiskCacheStore(
-        cache_dir=DiskCacheStore().cache_dir + "/era5ml-" + "_".join(f"{edge:g}" for edge in area)
+        cache_dir=f"{DiskCacheStore().cache_dir}/{'era5ml' if weather == Weather.CDS else 'arco'}-"
+        + "_".join(f"{edge:g}" for edge in area)
     )
     time_bounds = (first.replace(tzinfo=None), last.replace(tzinfo=None) + dt.timedelta(hours=23))
+    variables = (*Cocip.met_variables, Cocip.optional_met_variables[1])  # no geopotential
+    if weather == Weather.ARCO:
+        return (
+            RegionalERA5ARCO(
+                time=time_bounds, variables=variables, area=area, cachestore=cachestore
+            ),
+            ERA5ARCO(time=time_bounds, variables=Cocip.rad_variables, pressure_levels=-1),
+        )
     model_levels = RegionalERA5ModelLevel(
         time=time_bounds,
-        variables=(*Cocip.met_variables, Cocip.optional_met_variables[1]),  # no geopotential
+        variables=variables,
         model_levels=MODEL_LEVELS,
         area=area,
         cachestore=cachestore,
@@ -398,7 +455,7 @@ def weather_sources(
 
 
 def read_weather(
-    day: dt.datetime, area: tuple[float, float, float, float]
+    day: dt.datetime, area: tuple[float, float, float, float], weather: Weather
 ) -> tuple[MetDataset, MetDataset]:
     """Read ERA5 for the flights of a day: the day and the next one.
 
@@ -410,20 +467,24 @@ def read_weather(
         The day of the flights, at 00:00 UTC.
     area
         North, west, south and east edges, in degrees, from `weather_area`.
+    weather
+        Where ERA5 comes from.
 
     Returns
     -------
     tuple[pycontrails.MetDataset, pycontrails.MetDataset]
         The weather on pressure levels, and the top-of-atmosphere radiation fluxes.
     """
-    model_levels, radiation = weather_sources(day, day + dt.timedelta(days=1), area)
+    model_levels, radiation = weather_sources(day, day + dt.timedelta(days=1), area, weather)
     met = model_levels.open_metdataset()
     rad = radiation.open_metdataset()
-    LOG.info("ERA5 over %s (N, W, S, E): %s", area, dict(met.data.sizes))
+    LOG.info("ERA5 (%s) over %s (N, W, S, E): %s", weather, area, dict(met.data.sizes))
     return met, rad
 
 
-def drop_weather(date: dt.datetime, area: tuple[float, float, float, float]) -> None:
+def drop_weather(
+    date: dt.datetime, area: tuple[float, float, float, float], weather: Weather
+) -> None:
     """Delete the cached ERA5 of a date, once no day left in the run needs it.
 
     A run over long-haul flights covers half the globe: some 8 GB a date.
@@ -434,8 +495,10 @@ def drop_weather(date: dt.datetime, area: tuple[float, float, float, float]) -> 
         The date, at 00:00 UTC.
     area
         North, west, south and east edges, in degrees, from `weather_area`.
+    weather
+        Where ERA5 comes from.
     """
-    for source in weather_sources(date, date, area):
+    for source in weather_sources(date, date, area, weather):
         for time in source.timesteps:
             Path(source.create_cachepath(time)).unlink(missing_ok=True)
 
@@ -608,7 +671,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     Returns
     -------
     argparse.Namespace
-        ``start``, the first day (UTC), and ``days``, the number of days.
+        ``start``, the first day (UTC), ``days``, the number of days, and ``weather``,
+        where ERA5 comes from.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
@@ -618,6 +682,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="first day of departures, YYYY-MM-DD",
     )
     parser.add_argument("--days", type=int, default=1, help="number of days (default: 1)")
+    parser.add_argument(
+        "--weather",
+        type=Weather,
+        choices=list(Weather),
+        default=Weather.CDS,
+        help="where ERA5 comes from: the Copernicus CDS or Google's ARCO-ERA5 (default: cds)",
+    )
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
@@ -629,6 +700,7 @@ def process_day(
     flights: pd.DataFrame,
     points: pd.DataFrame,
     area: tuple[float, float, float, float],
+    weather: Weather,
     performance: PSFlight,
     impacts: list[pd.DataFrame],
     csv_path: Path,
@@ -643,6 +715,8 @@ def process_day(
         The departures of the run and their trajectory points.
     area
         The area of the weather, from `weather_area`.
+    weather
+        Where ERA5 comes from.
     performance
         The aircraft performance model, with ``PS_PROXY`` among its synonyms.
     impacts
@@ -656,7 +730,7 @@ def process_day(
     if not fleet:
         LOG.info("%s: no flight through CoCiP", f"{day:%Y-%m-%d}")
         return
-    met, rad = read_weather(day, area)
+    met, rad = read_weather(day, area, weather)
     impact = contrail_impact(fleet, met, rad, performance, day_flights)
     # Closed, so that deleting the cached files frees their space.
     met.data.close()
@@ -700,10 +774,10 @@ def main(argv: list[str] | None = None) -> None:
         if f"{day:%Y-%m-%d}" in days_done:
             LOG.info("%s: already in %s", f"{day:%Y-%m-%d}", csv_path)
         else:
-            process_day(day, flights, points, area, performance, impacts, csv_path)
+            process_day(day, flights, points, area, args.weather, performance, impacts, csv_path)
         # The next day needs this day's next date only.
-        drop_weather(day, area)
-    drop_weather(end, area)
+        drop_weather(day, area, args.weather)
+    drop_weather(end, area, args.weather)
 
     if impacts:
         log_impact(
