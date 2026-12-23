@@ -4,11 +4,12 @@ The script version of ``notebooks/eurocontrol_flights.ipynb``, over several days
 the EUROCONTROL ADRR flights that left ``AIRPORT`` over the days from the PIAF data lake,
 and logs their count per day, their aircraft types and destinations. For each day, it runs
 the actual trajectories through CoCiP (pycontrails) on ERA5, burning Jet A-1 and again
-burning a blend of ``SAF_BLEND_PCT`` % SAF, logs the energy forcing, its CO2 equivalent and
-the CO2 emitted per flight, and saves a map of the trajectories to ``plots/``. The results
-per flight of every day go to a single CSV in ``output/``, written again after each day.
-Run again with the same arguments, the script skips the days already in that CSV, so a job
-stopped by its time limit resumes where it was.
+burning each blend of ``SAF_BLENDS_PCT`` % SAF, logs the energy forcing, its CO2 equivalent,
+the CO2 emitted and the nvPM emission indices averaged over the cruise per flight, and
+saves a map of the trajectories to ``plots/``. The results per flight of every day go to a
+single CSV in ``output/``, written again after each day. Run again with the same arguments,
+the script skips the days already in that CSV, so a job stopped by its time limit resumes
+where it was.
 
 Run with ``uv run python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10``; the
 Slurm jobs of ``scripts/slurm/`` run it on the cluster. ``--weather cds`` reads ERA5 from
@@ -60,6 +61,7 @@ from dotenv import load_dotenv
 from piaf_datalake.client import traffic
 from pycontrails import Flight, MetDataset, SAFBlend
 from pycontrails.core.cache import DiskCacheStore
+from pycontrails.core.flight import FlightPhase
 from pycontrails.datalib.ecmwf import ERA5, ERA5ARCO, ERA5ModelLevel
 from pycontrails.datalib.ecmwf.arco_era5 import open_arco_era5_model_level_data
 from pycontrails.models.cocip import Cocip
@@ -100,8 +102,10 @@ PS_PROXY = {
     **dict.fromkeys(["C510", "C525", "C25A", "C25B", "C25C", "E50P", "E55P", "PC24"], "E135"),
 }
 
-SAF_BLEND_PCT = 50.0  # SAF share of the blend of the second CoCiP run
-SAF = f"saf{SAF_BLEND_PCT:g}"  # tag of the columns of that run
+SAF_BLENDS_PCT = (50.0, 100.0)  # SAF shares of the blends of the runs after Jet A-1's
+# Tag of the columns of each run, in a column name before its unit.
+FUEL_TAGS = ("", *(f" saf{pct:g}" for pct in SAF_BLENDS_PCT))
+MG_PER_KG = 1e6
 
 MARGIN_DEG = 10  # around the trajectories, for the contrails to drift
 # Model levels 60 to 100 (98 to 590 hPa at standard surface pressure) hold the default
@@ -510,6 +514,25 @@ def drop_weather(
             Path(source.create_cachepath(time)).unlink(missing_ok=True)
 
 
+def cruise_mean(flight: Flight, variable: str) -> float:
+    """Return the mean of a flight's variable over its cruise segments.
+
+    Parameters
+    ----------
+    flight
+        A flight from CoCiP.
+    variable
+        The name of the variable.
+
+    Returns
+    -------
+    float
+        The mean, NaN if the flight has no cruise segment.
+    """
+    is_cruise = flight.segment_phase() == FlightPhase.CRUISE
+    return float(np.nanmean(flight[variable][is_cruise])) if is_cruise.any() else np.nan
+
+
 def contrail_impact(
     fleet: list[Flight],
     met: MetDataset,
@@ -533,8 +556,10 @@ def contrail_impact(
     Returns
     -------
     pandas.DataFrame
-        Per flight, the energy forcing (``ef (J)``), its CO2 equivalent (``co2e (t)``) and
-        the CO2 emitted (``co2 (t)``), the largest energy forcing first.
+        Per flight, the energy forcing (``ef (J)``), its CO2 equivalent (``co2e (t)``), the
+        CO2 emitted (``co2 (t)``) and the nvPM number and mass emission indices averaged
+        over the cruise (``nvpm_ei_n cruise (kg-1)``, ``nvpm_ei_m cruise (mg/kg)``; NaN
+        without cruise), the largest energy forcing first.
     """
     cocip = Cocip(
         met=met,
@@ -557,6 +582,8 @@ def contrail_impact(
             "co2 (t)": np.nansum(jet.fuel_burn(fl["fuel_flow"], fl.segment_duration()))
             * fl.fuel.ei_co2
             / KG_PER_T,
+            "nvpm_ei_n cruise (kg-1)": cruise_mean(fl, "nvpm_ei_n"),
+            "nvpm_ei_m cruise (mg/kg)": cruise_mean(fl, "nvpm_ei_m") * MG_PER_KG,
         }
         for fl in flown
     ).merge(day_flights[["ectrl_id", "ades"]].astype({"ades": str}), on="ectrl_id")
@@ -577,8 +604,8 @@ def log_impact(impact: pd.DataFrame, label: str) -> None:
     Parameters
     ----------
     impact
-        The contrail impact per flight, from `contrail_impact`, with that of `SAF_BLEND_PCT`
-        % SAF in the columns tagged ``SAF``.
+        The contrail impact per flight, from `contrail_impact`, with that of each blend of
+        ``SAF_BLENDS_PCT`` in the columns tagged as in ``FUEL_TAGS``.
     label
         What the flights are, such as their day, for the log.
     """
@@ -588,14 +615,20 @@ def log_impact(impact: pd.DataFrame, label: str) -> None:
             ("ef", "J", "{:.2e}"),
             ("co2", "t", "{:.2f}"),
             ("co2e", "t", "{:.2f}"),
+            ("nvpm_ei_n cruise", "kg-1", "{:.2e}"),
+            ("nvpm_ei_m cruise", "mg/kg", "{:.2f}"),
         )
-        for tag in ("", f" {SAF}")
+        for tag in FUEL_TAGS
     }
+    saf_totals = "; ".join(
+        f"with {pct:g} % SAF: {(impact[f'ef{tag} (J)'].fillna(0) != 0).sum()} flights, "
+        f"{impact[f'co2e{tag} (t)'].sum():.2f} t CO2e, {impact[f'co2{tag} (t)'].sum():.2f} t CO2"
+        for pct, tag in zip(SAF_BLENDS_PCT, FUEL_TAGS[1:], strict=True)
+    )
     top = impact.head(TOP_IMPACT)
     LOG.info(
         "%s: %d of the %d flights formed persistent contrails, total EF %.2e J "
-        "(%.2f t CO2e), CO2 emitted %.2f t, warming flights %d; with %g %% SAF: %d flights, "
-        "%.2f t CO2e, %.2f t CO2\n%s",
+        "(%.2f t CO2e), CO2 emitted %.2f t, warming flights %d; %s\n%s",
         label,
         (impact["ef (J)"] != 0).sum(),
         len(impact),
@@ -603,10 +636,7 @@ def log_impact(impact: pd.DataFrame, label: str) -> None:
         impact["co2e (t)"].sum(),
         impact["co2 (t)"].sum(),
         (impact["ef (J)"] > 0).sum(),
-        SAF_BLEND_PCT,
-        (impact[f"ef {SAF} (J)"].fillna(0) != 0).sum(),
-        impact[f"co2e {SAF} (t)"].sum(),
-        impact[f"co2 {SAF} (t)"].sum(),
+        saf_totals,
         top.assign(**{col: top[col].map(fmt.format) for col, fmt in formats.items()}).to_string(),
     )
 
@@ -733,7 +763,7 @@ def process_day(
 ) -> None:
     """Estimate the contrail impact of a day's flights, map them and save the run's CSV.
 
-    CoCiP runs twice on the same weather: on Jet A-1, then on ``SAF_BLEND_PCT`` % SAF.
+    CoCiP runs on the same weather on Jet A-1, then on each blend of ``SAF_BLENDS_PCT``.
 
     Parameters
     ----------
@@ -760,14 +790,14 @@ def process_day(
         return
     met, rad = read_weather(day, area, weather)
     impact = contrail_impact(fleet, met, rad, performance, day_flights)
-    saf_fleet = [flight.copy(fuel=SAFBlend(SAF_BLEND_PCT)) for flight in fleet]
-    saf_impact = contrail_impact(saf_fleet, met, rad, performance, day_flights)
-    impact = impact.merge(
-        saf_impact[["ectrl_id", "ef (J)", "co2 (t)", "co2e (t)"]].rename(
-            columns=lambda name: name.replace(" (", f" {SAF} (")
-        ),
-        on="ectrl_id",
-    )
+    per_fuel = [name for name in impact.columns if " (" in name]
+    for pct, tag in zip(SAF_BLENDS_PCT, FUEL_TAGS[1:], strict=True):
+        saf_fleet = [flight.copy(fuel=SAFBlend(pct)) for flight in fleet]
+        saf_impact = contrail_impact(saf_fleet, met, rad, performance, day_flights)
+        tagged = {name: name.replace(" (", f"{tag} (") for name in per_fuel}
+        impact = impact.merge(
+            saf_impact[["ectrl_id", *per_fuel]].rename(columns=tagged), on="ectrl_id"
+        )
     # Closed, so that deleting the cached files frees their space.
     met.data.close()
     rad.data.close()
