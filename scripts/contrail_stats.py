@@ -64,7 +64,6 @@ TARGETED_BLENDS = ((" saf30", 0.3), (SAF50, SAF50_SHARE), (" saf100", 1.0))
 EI_CO2 = JetA().ei_co2  # kg CO2 per kg of fuel, the same for SAF in pycontrails
 NEGLIGIBLE_T = 0.01  # contrail CO2e changes below this count as none
 TOP_FLIGHTS = 15  # flights of largest benefit, and of largest loss, logged
-MARKED_SHARE = 0.95  # share of the gains marked on the targeting curve
 SAF_USAGE_SHARE = 0.05  # SAF share of all the fuel burnt, compared spread and targeted
 USAGE_BLEND = f" saf{PERCENT * SAF_USAGE_SHARE:g}"  # tag of the blend of that share
 
@@ -499,20 +498,6 @@ def plot_targeting(flights: pd.DataFrame, usage: pd.DataFrame, stem: str) -> Pat
     benefit = np.concatenate([[0.0], ranked["benefit (t)"].cumsum().to_numpy()])
     fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
     ax.plot(saf, benefit, color=COLOURS["50 % SAF"], linewidth=2)
-    # The curve flattens long before its end: flights whose contrails barely change.
-    mark = np.argmax(benefit >= MARKED_SHARE * benefit.max())
-    ax.scatter(
-        saf[mark], benefit[mark], s=MARKER_SIZE, color=COLOURS["50 % SAF"], edgecolor="white"
-    )
-    ax.annotate(
-        f"{PERCENT * MARKED_SHARE:.0f} % of the gains: {benefit[mark]:.0f} t CO2e "
-        f"with {saf[mark]:.0f} t SAF",
-        (saf[mark], benefit[mark]),
-        xytext=(10, -16),
-        textcoords="offset points",
-        color=INK_SECONDARY,
-        fontsize="small",
-    )
     budget = usage["saf (t)"].iloc[0]
     ax.axvline(budget, color=INK_SECONDARY, linewidth=1, linestyle="--")
     ax.annotate(
