@@ -2,10 +2,11 @@
 
 Reads the CSV of a run (1-10 January 2025 by default), logs the totals per fuel, per day
 and per aircraft type, and how concentrated the contrail impact is on a few flights, and
-saves four figures to ``plots/``: the contrail CO2e per day and fuel, the share of the
+saves five figures to ``plots/``: the contrail CO2e per day and fuel, the share of the
 impact by share of flights, the SAF reduction of each flight's contrail CO2e against that of
-its nvPM number in cruise, and the contrail benefit of 50 % SAF by SAF allocated, best
-flights first.
+its nvPM number in cruise, the contrail benefit of 50 % SAF by SAF allocated, best flights
+first, and the change of the contrail EF by share of flights getting SAF, for each blend
+within the same SAF.
 
 The benefit of a SAF blend to a flight is the contrail CO2e it saves against Jet A-1; the
 SAF it takes is the blend's share of the fuel burnt, from the CO2 emitted and the CO2 per kg
@@ -56,6 +57,7 @@ TOP_TYPES = 10
 # relative changes are noise.
 MIN_CO2E_T = 1.0
 MARKER_SIZE = 64  # points squared, about 8 px
+MARGIN = 0.1  # share of the axis ranges added past the ends of the targeting curves
 
 SAF50 = " saf50"  # tag of the columns of the 50 % blend
 SAF50_SHARE = 0.5
@@ -296,6 +298,36 @@ def log_benefit(flights: pd.DataFrame) -> None:
     )
 
 
+def best_flights(impact: pd.DataFrame, tag: str, share: float, budget: float) -> pd.DataFrame:
+    """Return the flights of best benefit per tonne of SAF that a blend fuels within a budget.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+    tag
+        The tag of the blend's columns.
+    share
+        The SAF share of the blend.
+    budget
+        The SAF available, in tonnes; whole flights, until the next one would exceed it.
+
+    Returns
+    -------
+    pandas.DataFrame
+        The rows of `blend_benefit` for those flights, best benefit per tonne of SAF first.
+    """
+    ranked = blend_benefit(impact, tag, share).sort_values(
+        "benefit per saf (t/t)", ascending=False
+    )
+    return ranked[ranked["saf (t)"].cumsum() <= budget]
+
+
+def usage_budget(impact: pd.DataFrame) -> float:
+    """Return the SAF, in tonnes, of a ``SAF_USAGE_SHARE`` blend on every flight."""
+    return float(blend_benefit(impact, USAGE_BLEND, SAF_USAGE_SHARE)["saf (t)"].sum())
+
+
 def compare_usage(impact: pd.DataFrame) -> pd.DataFrame:
     """Compare the contrail CO2e saved by SAF making ``SAF_USAGE_SHARE`` of all the fuel.
 
@@ -314,18 +346,16 @@ def compare_usage(impact: pd.DataFrame) -> pd.DataFrame:
         A row per way of using the SAF: the flights getting SAF, the SAF, the contrail CO2e
         saved, per tonne of SAF, and against the spread blend.
     """
-    spread = blend_benefit(impact, USAGE_BLEND, SAF_USAGE_SHARE)
-    budget = spread["saf (t)"].sum()
+    budget = usage_budget(impact)
     rows = {
-        f"{PERCENT * SAF_USAGE_SHARE:g} % blend on every flight": spread,
+        f"{PERCENT * SAF_USAGE_SHARE:g} % blend on every flight": blend_benefit(
+            impact, USAGE_BLEND, SAF_USAGE_SHARE
+        ),
     }
     for tag, share in TARGETED_BLENDS:
-        ranked = blend_benefit(impact, tag, share).sort_values(
-            "benefit per saf (t/t)", ascending=False
+        rows[f"{PERCENT * share:g} % blend on the best flights"] = best_flights(
+            impact, tag, share, budget
         )
-        rows[f"{PERCENT * share:g} % blend on the best flights"] = ranked[
-            ranked["saf (t)"].cumsum() <= budget
-        ]
     usage = pd.DataFrame(
         {
             name: {
@@ -533,6 +563,83 @@ def plot_targeting(flights: pd.DataFrame, usage: pd.DataFrame, stem: str) -> Pat
     return save(fig, f"{stem}_saf50_targeting")
 
 
+def plot_ef_change(impact: pd.DataFrame, stem: str) -> Path:
+    """Plot the change of the contrail EF by share of the flights getting SAF, per blend.
+
+    Each blend of ``TARGETED_BLENDS`` goes to the flights of best benefit per tonne of SAF,
+    until the SAF of a ``SAF_USAGE_SHARE`` blend on every flight runs out; a dotted line marks
+    that blend on every flight. The change is that of the EF of all the flights against
+    Jet A-1, the same in percent as that of the contrail CO2e.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    budget = usage_budget(impact)
+    total = impact["co2e (t)"].sum()
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    last = 0.0
+    for (label, tag, colour), (_, share) in zip(FUELS[2:], TARGETED_BLENDS, strict=True):
+        fuelled = best_flights(impact, tag, share, budget)
+        flights = PERCENT * np.arange(len(fuelled) + 1) / len(impact)
+        change = np.concatenate(
+            [[0.0], -PERCENT * fuelled["benefit (t)"].cumsum().to_numpy() / total]
+        )
+        ax.plot(flights, change, color=colour, linewidth=2)
+        last = max(last, flights[-1])
+        ax.scatter(
+            flights[-1], change[-1], s=MARKER_SIZE, color=colour, edgecolor="white", zorder=3
+        )
+        ax.annotate(
+            f"{label}: {change[-1]:.1f} %, {len(fuelled)} flights",
+            (flights[-1], change[-1]),
+            xytext=(0, -10),
+            textcoords="offset points",
+            ha="right",
+            va="top",
+            color=INK,
+            fontsize="small",
+        )
+    spread = blend_benefit(impact, USAGE_BLEND, SAF_USAGE_SHARE)["benefit (t)"].sum()
+    spread_change = -PERCENT * spread / total
+    spread_label = f"{PERCENT * SAF_USAGE_SHARE:g} % SAF"
+    ax.axhline(spread_change, color=COLOURS[spread_label], linewidth=2, linestyle=":")
+    ax.annotate(
+        f"{spread_label} on every flight: {spread_change:.1f} %",
+        (1, spread_change),
+        xycoords=ax.get_yaxis_transform(),
+        xytext=(-6, -6),
+        textcoords="offset points",
+        ha="right",
+        va="top",
+        color=INK,
+        fontsize="small",
+    )
+    ax.axhline(0, color=AXIS, linewidth=1)
+    ax.set_xlim(0, (1 + MARGIN) * last)
+    ax.margins(y=MARGIN)
+    ax.set_xlabel(
+        "Flights getting SAF, best benefit per tonne of SAF first (%)", color=INK_SECONDARY
+    )
+    ax.set_ylabel("Change of the contrail EF against Jet A-1 (%)", color=INK_SECONDARY)
+    ax.set_title(
+        f"Targeted SAF within {PERCENT * SAF_USAGE_SHARE:g} % of all the fuel "
+        f"({budget:.0f} t), {len(impact)} flights",
+        color=INK,
+        loc="left",
+    )
+    style_axes(ax)
+    return save(fig, f"{stem}_ef_change")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line.
 
@@ -605,6 +712,7 @@ def main(argv: list[str] | None = None) -> None:
         plot_concentration(impact, stem),
         plot_reduction(impact, stem),
         plot_targeting(benefit, usage, stem),
+        plot_ef_change(impact, stem),
     ):
         LOG.info("Figure saved to %s", path)
 
