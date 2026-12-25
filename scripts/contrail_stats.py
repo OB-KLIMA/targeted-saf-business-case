@@ -1,12 +1,12 @@
 """Basic statistics of a run of ``eurocontrol_flights.py``: contrail impact on Jet A-1 and SAF.
 
-Reads the CSV of a run (1-10 January 2025 by default), logs the totals per fuel, per day
-and per aircraft type, and how concentrated the contrail impact is on a few flights, and
-saves five figures to ``plots/``: the contrail CO2e per day and fuel, the share of the
-impact by share of flights, the SAF reduction of each flight's contrail CO2e against that of
-its nvPM number in cruise, the contrail benefit of 50 % SAF by SAF allocated, best flights
-first, and the change of the contrail EF by share of flights getting SAF, for each blend
-within the same SAF.
+Reads the CSVs of a run (all those in ``output/`` by default), logs the totals per month,
+per fuel, per day and per aircraft type, and how concentrated the contrail impact is on a
+few flights, and saves five figures to ``plots/``: the contrail CO2e per day and fuel, the
+share of the impact by share of flights, the SAF reduction of each flight's contrail CO2e
+against that of its nvPM number in cruise, the contrail benefit of 50 % SAF by SAF
+allocated, best flights first, and the change of the contrail EF by share of flights
+getting SAF, for each blend within the same SAF.
 
 The benefit of a SAF blend to a flight is the contrail CO2e it saves against Jet A-1; the
 SAF it takes is the blend's share of the fuel burnt, from the CO2 emitted and the CO2 per kg
@@ -17,7 +17,8 @@ With SAF making ``SAF_USAGE_SHARE`` of all the fuel, the script compares a blend
 share on every flight with the same SAF on the flights of best benefit per tonne of SAF, as
 a 30 %, 50 % or 100 % blend: the targeted SAF service against spreading the SAF.
 
-Run with ``uv run python scripts/contrail_stats.py`` or with the path of another CSV.
+Run with ``uv run python scripts/contrail_stats.py`` or with the paths of some CSVs, such as
+the batches of a month, read as one run.
 """
 
 import argparse
@@ -31,7 +32,8 @@ from pycontrails import JetA
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CSV = ROOT / "output" / "contrail_impact_LFPB_20250101_10d.csv"
+OUTPUT = ROOT / "output"
+CSV_PATTERN = "contrail_impact_*.csv"  # the CSVs that eurocontrol_flights.py writes
 PLOTS = ROOT / "plots"
 PLOT_DPI = 150
 
@@ -63,6 +65,7 @@ SAF50 = " saf50"  # tag of the columns of the 50 % blend
 SAF50_SHARE = 0.5
 # Blends that targeting puts on the best flights: tag of their columns, SAF share.
 TARGETED_BLENDS = ((" saf30", 0.3), (SAF50, SAF50_SHARE), (" saf100", 1.0))
+KG_PER_T = 1000
 EI_CO2 = JetA().ei_co2  # kg CO2 per kg of fuel, the same for SAF in pycontrails
 NEGLIGIBLE_T = 0.01  # contrail CO2e changes below this count as none
 TOP_FLIGHTS = 15  # flights of largest benefit, and of largest loss, logged
@@ -73,7 +76,7 @@ LOG = logging.getLogger(__name__)
 
 
 def read_impact(path: Path) -> pd.DataFrame:
-    """Read the CSV of a run and check it holds every fuel.
+    """Read the CSV of a run and check it holds every fuel and the distance flown.
 
     Parameters
     ----------
@@ -88,14 +91,52 @@ def read_impact(path: Path) -> pd.DataFrame:
     Raises
     ------
     ValueError
-        If a column of a fuel is missing, as in a CSV of a run without SAF.
+        If a column is missing, as in a CSV of a run without SAF or without distances.
     """
     impact = pd.read_csv(path)
-    missing = [f"co2e{tag} (t)" for _, tag, _ in FUELS if f"co2e{tag} (t)" not in impact]
+    required = [f"co2e{tag} (t)" for _, tag, _ in FUELS] + ["distance (km)"]
+    missing = [name for name in required if name not in impact]
     if missing:
-        msg = f"{path} lacks the columns {missing}: is it from a run with SAF?"
+        msg = f"{path} lacks the columns {missing}: is it from an older run?"
         raise ValueError(msg)
     return impact
+
+
+def month_totals(impact: pd.DataFrame) -> pd.DataFrame:
+    """Return the totals on Jet A-1 of each month and of all.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per month, then ``all``: the days, the flights, the CO2 emitted, the
+        contrail CO2e, the distance flown, the contrail CO2e per km flown and the ratio of
+        the contrail CO2e to the CO2.
+    """
+
+    def totals(flights: pd.DataFrame) -> pd.Series:
+        return pd.Series(
+            {
+                "days": flights["day"].nunique(),
+                "flights": len(flights),
+                "co2 (t)": flights["co2 (t)"].sum(),
+                "contrail co2e (t)": flights["co2e (t)"].sum(),
+                "distance (km)": flights["distance (km)"].sum(),
+            }
+        )
+
+    rows = {month: totals(flights) for month, flights in impact.groupby(impact["day"].str[:7])}
+    rows["all"] = totals(impact)
+    table = pd.DataFrame(rows).T.astype({"days": int, "flights": int})
+    table["contrail co2e per km (kg)"] = (
+        KG_PER_T * table["contrail co2e (t)"] / table["distance (km)"]
+    )
+    table["contrail co2e / co2"] = table["contrail co2e (t)"] / table["co2 (t)"]
+    return table
 
 
 def fuel_totals(impact: pd.DataFrame) -> pd.DataFrame:
@@ -651,17 +692,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     Returns
     -------
     argparse.Namespace
-        ``csv``, the CSV of the run.
+        ``csv``, the CSVs of the run, and ``name``, its name in the figure files.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
         "csv",
-        nargs="?",
+        nargs="*",
         type=Path,
-        default=DEFAULT_CSV,
-        help=f"CSV of a run (default: {DEFAULT_CSV.relative_to(ROOT)})",
+        default=sorted(OUTPUT.glob(CSV_PATTERN)),
+        help=f"CSVs of a run, read as one (default: output/{CSV_PATTERN})",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--name",
+        help="name of the run in the figure files (default: the stem of a single CSV, "
+        "else the first and last days)",
+    )
+    args = parser.parse_args(argv)
+    if not args.csv:
+        parser.error(f"no CSV given and none in {OUTPUT} matches {CSV_PATTERN}")
+    return args
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -674,16 +723,21 @@ def main(argv: list[str] | None = None) -> None:
     """
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    impact = read_impact(args.csv)
-    stem = args.csv.stem
+    impact = pd.concat([read_impact(path) for path in args.csv], ignore_index=True)
+    stem = args.name or (
+        args.csv[0].stem
+        if len(args.csv) == 1
+        else f"contrail_impact_{impact['day'].min()}_{impact['day'].max()}"
+    )
     days = daily_totals(impact)
     LOG.info(
         "%s: %d flights over %d days, %d with persistent contrails",
-        args.csv.name,
+        ", ".join(path.name for path in args.csv),
         len(impact),
         len(days),
         (impact["ef (J)"] != 0).sum(),
     )
+    LOG.info("Totals per month\n%s\n", month_totals(impact).round(2).to_string())
     LOG.info("Totals per fuel\n%s\n", fuel_totals(impact).round(2).to_string())
     LOG.info("Per day\n%s\n", days.round(2).to_string())
     LOG.info(
