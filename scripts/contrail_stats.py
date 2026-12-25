@@ -2,11 +2,12 @@
 
 Reads the CSVs of a run (all those in ``output/`` by default), logs the totals per month,
 per fuel, per day and per aircraft type, and how concentrated the contrail impact is on a
-few flights, and saves five figures to ``plots/``: the contrail CO2e per day and fuel, the
+few flights, and saves six figures to ``plots/``: the contrail CO2e per day and fuel, the
 share of the impact by share of flights, the SAF reduction of each flight's contrail CO2e
 against that of its nvPM number in cruise, the contrail benefit of 50 % SAF by SAF
-allocated, best flights first, and the change of the contrail EF by share of flights
-getting SAF, for each blend within the same SAF.
+allocated, best flights first, the change of the contrail EF by share of flights getting
+SAF, for each blend within the same SAF, and the change of the contrail EF, the nvPM
+emissions and the fuel with the blend.
 
 The benefit of a SAF blend to a flight is the contrail CO2e it saves against Jet A-1; the
 SAF it takes is the blend's share of the fuel burnt, from the CO2 emitted and the CO2 per kg
@@ -71,6 +72,13 @@ NEGLIGIBLE_T = 0.01  # contrail CO2e changes below this count as none
 TOP_FLIGHTS = 15  # flights of largest benefit, and of largest loss, logged
 SAF_USAGE_SHARE = 0.05  # SAF share of all the fuel burnt, compared spread and targeted
 USAGE_BLEND = f" saf{PERCENT * SAF_USAGE_SHARE:g}"  # tag of the blend of that share
+# Variables whose change with the blend is plotted: label, colour (categorical slots 1-4).
+BLEND_VARIABLES = (
+    ("Contrail EF", "#257de0"),
+    ("nvPM number EI, cruise", "#f47230"),
+    ("nvPM mass EI, cruise", "#00b894"),
+    ("Fuel burnt", "#f2a600"),
+)
 # SAF shares of all the fuel burnt marked on the curves of the EF change, the largest last.
 BUDGET_SHARES = (0.01, 0.02, SAF_USAGE_SHARE)
 
@@ -102,6 +110,53 @@ def read_impact(path: Path) -> pd.DataFrame:
         msg = f"{path} lacks the columns {missing}: is it from an older run?"
         raise ValueError(msg)
     return impact
+
+
+def blend_changes(impact: pd.DataFrame) -> pd.DataFrame:
+    """Return the change of the contrail EF, the nvPM emissions and the fuel with the blend.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per SAF share of the blend, in percent, and a column per variable of
+        ``BLEND_VARIABLES``: its change from Jet A-1, in percent. The EF is that of all the
+        flights; the nvPM indices are their cruise means weighted by the fuel on Jet A-1, over
+        the flights with a cruise on every fuel; the fuel is that of all the flights, from
+        their CO2, whose emission index pycontrails keeps that of Jet A-1.
+    """
+    labels = [label for label, _ in BLEND_VARIABLES]
+    nvpm = [
+        f"nvpm_ei_{kind} cruise{tag} ({unit})"
+        for _, tag, _ in FUELS
+        for kind, unit in (("n", "kg-1"), ("m", "mg/kg"))
+    ]
+    cruising = impact.dropna(subset=nvpm)
+    fuel = cruising["co2 (t)"]
+
+    def totals(tag: str) -> list[float]:
+        return [
+            impact[f"ef{tag} (J)"].sum(),
+            (cruising[f"nvpm_ei_n cruise{tag} (kg-1)"] * fuel).sum() / fuel.sum(),
+            (cruising[f"nvpm_ei_m cruise{tag} (mg/kg)"] * fuel).sum() / fuel.sum(),
+            impact[f"co2{tag} (t)"].sum(),
+        ]
+
+    table = pd.DataFrame(
+        [totals(tag) for _, tag, _ in FUELS],
+        index=pd.Index([blend_pct(tag) for _, tag, _ in FUELS], name="saf (%)"),
+        columns=labels,
+    )
+    return PERCENT * (table / table.iloc[0] - 1)
+
+
+def blend_pct(tag: str) -> float:
+    """Return the SAF share, in percent, of the fuel of a column tag, 0 for Jet A-1."""
+    return float(tag.removeprefix(" saf") or 0)
 
 
 def month_totals(impact: pd.DataFrame) -> pd.DataFrame:
@@ -703,6 +758,51 @@ def plot_ef_change(impact: pd.DataFrame, stem: str) -> Path:
     return save(fig, f"{stem}_ef_change")
 
 
+def plot_blend_changes(changes: pd.DataFrame, stem: str) -> Path:
+    """Plot the change of the contrail EF, the nvPM emissions and the fuel with the blend.
+
+    Parameters
+    ----------
+    changes
+        From `blend_changes`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    for label, colour in BLEND_VARIABLES:
+        ax.plot(
+            changes.index,
+            changes[label],
+            color=colour,
+            linewidth=2,
+            marker="o",
+            markersize=6,
+            markeredgecolor="white",
+        )
+        ax.annotate(
+            f"{label}: {changes[label].iloc[-1]:.1f} %",
+            (changes.index[-1], changes[label].iloc[-1]),
+            xytext=(8, 0),
+            textcoords="offset points",
+            va="center",
+            color=INK,
+            fontsize="small",
+        )
+    ax.axhline(0, color=AXIS, linewidth=1)
+    ax.set_xticks(changes.index)
+    ax.set_xlim(0, PERCENT)
+    ax.set_xlabel("SAF in the blend (%)", color=INK_SECONDARY)
+    ax.set_ylabel("Change against Jet A-1 (%)", color=INK_SECONDARY)
+    ax.set_title("Contrails, nvPM and fuel by SAF blend, all flights", color=INK, loc="left")
+    style_axes(ax)
+    return save(fig, f"{stem}_blend_changes")
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line.
 
@@ -761,6 +861,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     LOG.info("Totals per month\n%s\n", month_totals(impact).round(2).to_string())
     LOG.info("Totals per fuel\n%s\n", fuel_totals(impact).round(2).to_string())
+    changes = blend_changes(impact)
+    LOG.info("Change against Jet A-1 (%%)\n%s\n", changes.round(2).to_string())
     LOG.info("Per day\n%s\n", days.round(2).to_string())
     LOG.info(
         "Per aircraft type, top %d\n%s\n",
@@ -789,6 +891,7 @@ def main(argv: list[str] | None = None) -> None:
         plot_reduction(impact, stem),
         plot_targeting(benefit, usage, stem),
         plot_ef_change(impact, stem),
+        plot_blend_changes(changes, stem),
     ):
         LOG.info("Figure saved to %s", path)
 
