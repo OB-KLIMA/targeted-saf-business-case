@@ -103,7 +103,8 @@ PS_PROXY = {
     **dict.fromkeys(["C510", "C525", "C25A", "C25B", "C25C", "E50P", "E55P", "PC24"], "E135"),
 }
 
-SAF_BLENDS_PCT = (5.0, 30.0, 50.0, 100.0)  # SAF shares of the blends of the runs after Jet A-1's
+# SAF shares of the blends of the runs after Jet A-1's.
+SAF_BLENDS_PCT = (5.0, 30.0, 50.0, 70.0, 100.0)
 # Tag of the columns of each run, in a column name before its unit.
 FUEL_TAGS = ("", *(f" saf{pct:g}" for pct in SAF_BLENDS_PCT))
 MG_PER_KG = 1e6
