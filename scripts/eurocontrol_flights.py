@@ -801,6 +801,8 @@ def process_day(
         impact = impact.merge(
             saf_impact[["ectrl_id", *per_fuel]].rename(columns=tagged), on="ectrl_id"
         )
+    impact = impact.merge(day_flights[["ectrl_id", "actual_distance_flown_nm"]], on="ectrl_id")
+    impact["distance (km)"] = impact.pop("actual_distance_flown_nm") * NM_TO_KM
     # Closed, so that deleting the cached files frees their space.
     met.data.close()
     rad.data.close()
