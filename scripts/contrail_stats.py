@@ -71,6 +71,8 @@ NEGLIGIBLE_T = 0.01  # contrail CO2e changes below this count as none
 TOP_FLIGHTS = 15  # flights of largest benefit, and of largest loss, logged
 SAF_USAGE_SHARE = 0.05  # SAF share of all the fuel burnt, compared spread and targeted
 USAGE_BLEND = f" saf{PERCENT * SAF_USAGE_SHARE:g}"  # tag of the blend of that share
+# SAF shares of all the fuel burnt marked on the curves of the EF change, the largest last.
+BUDGET_SHARES = (0.01, 0.02, SAF_USAGE_SHARE)
 
 LOG = logging.getLogger(__name__)
 
@@ -608,9 +610,10 @@ def plot_ef_change(impact: pd.DataFrame, stem: str) -> Path:
     """Plot the change of the contrail EF by share of the flights getting SAF, per blend.
 
     Each blend of ``TARGETED_BLENDS`` goes to the flights of best benefit per tonne of SAF,
-    until the SAF of a ``SAF_USAGE_SHARE`` blend on every flight runs out; a dotted line marks
-    that blend on every flight. The change is that of the EF of all the flights against
-    Jet A-1, the same in percent as that of the contrail CO2e.
+    until the SAF of a ``SAF_USAGE_SHARE`` blend on every flight runs out; circles mark where
+    the SAF makes each of ``BUDGET_SHARES`` of all the fuel, and a dotted line the
+    ``SAF_USAGE_SHARE`` blend on every flight. The change is that of the EF of all the
+    flights against Jet A-1, the same in percent as that of the contrail CO2e.
 
     Parameters
     ----------
@@ -636,9 +639,28 @@ def plot_ef_change(impact: pd.DataFrame, stem: str) -> Path:
         )
         ax.plot(flights, change, color=colour, linewidth=2)
         last = max(last, flights[-1])
+        saf = fuelled["saf (t)"].cumsum().to_numpy()
+        marked = [
+            int((saf <= budget * budget_share / SAF_USAGE_SHARE).sum())
+            for budget_share in BUDGET_SHARES
+        ]
         ax.scatter(
-            flights[-1], change[-1], s=MARKER_SIZE, color=colour, edgecolor="white", zorder=3
+            flights[marked],
+            change[marked],
+            s=MARKER_SIZE,
+            color=colour,
+            edgecolor="white",
+            zorder=3,
         )
+        for budget_share, mark in zip(BUDGET_SHARES, marked, strict=True):
+            ax.annotate(
+                f"{PERCENT * budget_share:g} %",
+                (flights[mark], change[mark]),
+                xytext=(4, 4),
+                textcoords="offset points",
+                color=INK_SECONDARY,
+                fontsize="x-small",
+            )
         ax.annotate(
             f"{label}: {change[-1]:.1f} %, {len(fuelled)} flights",
             (flights[-1], change[-1]),
@@ -672,8 +694,8 @@ def plot_ef_change(impact: pd.DataFrame, stem: str) -> Path:
     )
     ax.set_ylabel("Change of the contrail EF against Jet A-1 (%)", color=INK_SECONDARY)
     ax.set_title(
-        f"Targeted SAF within {PERCENT * SAF_USAGE_SHARE:g} % of all the fuel "
-        f"({budget:.0f} t), {len(impact)} flights",
+        f"Targeted SAF making {', '.join(f'{PERCENT * b:g}' for b in BUDGET_SHARES[:-1])} "
+        f"and {PERCENT * BUDGET_SHARES[-1]:g} % of all the fuel, {len(impact)} flights",
         color=INK,
         loc="left",
     )
