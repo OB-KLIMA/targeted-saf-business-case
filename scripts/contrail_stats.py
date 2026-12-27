@@ -16,7 +16,7 @@ saving of SAF.
 
 With SAF making ``SAF_USAGE_SHARE`` of all the fuel, the script compares a blend of that
 share on every flight with the same SAF on the flights of best benefit per tonne of SAF, as
-a 30 %, 50 % or 100 % blend: the targeted SAF service against spreading the SAF.
+a 30 %, 50 %, 70 % or 100 % blend: the targeted SAF service against spreading the SAF.
 
 Run with ``uv run python scripts/contrail_stats.py`` or with the paths of some CSVs, such as
 the batches of a month, read as one run.
@@ -45,7 +45,8 @@ FUELS = (
     ("5 % SAF", " saf5", "#519ced"),
     ("30 % SAF", " saf30", "#257de0"),
     ("50 % SAF", " saf50", "#1b64be"),
-    ("100 % SAF", " saf100", "#0f4a96"),
+    ("70 % SAF", " saf70", "#1350a1"),
+    ("100 % SAF", " saf100", "#0e3d7e"),
 )
 COLOURS = {label: colour for label, _, colour in FUELS}
 INK = "#191919"
@@ -67,7 +68,7 @@ MARGIN = 0.1  # share of the axis ranges added past the ends of the targeting cu
 SAF50 = " saf50"  # tag of the columns of the 50 % blend
 SAF50_SHARE = 0.5
 # Blends that targeting puts on the best flights: tag of their columns, SAF share.
-TARGETED_BLENDS = ((" saf30", 0.3), (SAF50, SAF50_SHARE), (" saf100", 1.0))
+TARGETED_BLENDS = ((" saf30", 0.3), (SAF50, SAF50_SHARE), (" saf70", 0.7), (" saf100", 1.0))
 KG_PER_T = 1000
 EI_CO2 = JetA().ei_co2  # kg CO2 per kg of fuel, the same for SAF in pycontrails
 NEGLIGIBLE_T = 0.01  # contrail CO2e changes below this count as none
@@ -751,7 +752,7 @@ def plot_ef_change(impact: pd.DataFrame, stem: str) -> Path:
             (flights[-1], change[-1]),
             xytext=(0, -10),
             textcoords="offset points",
-            ha="right",
+            ha="right" if flights[-1] == last else "left",  # the longest has no room
             va="top",
             color=INK,
             fontsize="small",
