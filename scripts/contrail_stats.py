@@ -60,6 +60,8 @@ TOP_TYPES = 10
 # relative changes are noise.
 MIN_CO2E_T = 1.0
 MARKER_SIZE = 64  # points squared, about 8 px
+DAY_TICKS = 5  # days between the ticks of the daily plot
+MONTH_GAP = 2  # days left blank between the months of the daily plot
 MARGIN = 0.1  # share of the axis ranges added past the ends of the targeting curves
 
 SAF50 = " saf50"  # tag of the columns of the 50 % blend
@@ -503,7 +505,7 @@ def save(fig: plt.Figure, name: str) -> Path:
 
 
 def plot_daily(days: pd.DataFrame, stem: str) -> Path:
-    """Plot the contrail CO2e per day and fuel, on a log scale: days differ a hundredfold.
+    """Plot the contrail CO2e per day and fuel, the months side by side.
 
     Parameters
     ----------
@@ -517,18 +519,46 @@ def plot_daily(days: pd.DataFrame, stem: str) -> Path:
     pathlib.Path
         The PNG written.
     """
-    fig, ax = plt.subplots(figsize=(9, 5), layout="constrained")
-    positions = np.arange(len(days))
-    for label, _, colour in FUELS:
-        values = days[f"co2e {label} (t)"]
-        ax.plot(
-            positions, values, color=colour, linewidth=2, marker="o", markersize=8, label=label
+    fig, ax = plt.subplots(figsize=(12, 5), layout="constrained")
+    dates = pd.to_datetime(days.index)
+    month_of_day = dates.to_period("M")
+    gaps = MONTH_GAP * pd.factorize(month_of_day)[0]
+    positions = pd.Series(np.arange(len(days)) + gaps, index=days.index)
+    ax.axhline(0, color=AXIS, linewidth=1)
+    months = [month for _, month in positions.groupby(month_of_day)]
+    for month in months:
+        if month is not months[0]:
+            ax.axvline(
+                month.iloc[0] - (1 + MONTH_GAP) / 2,
+                color=INK_SECONDARY,
+                linewidth=1,
+                linestyle=":",
+            )
+        ax.text(
+            month.mean(),
+            -0.08,
+            f"{pd.Timestamp(month.index[0]):%B %Y}",
+            transform=ax.get_xaxis_transform(),
+            color=INK_SECONDARY,
+            ha="center",
+            va="top",
         )
-    ax.set_xticks(positions, pd.to_datetime(days.index).strftime("%d %b"))
-    ax.set_yscale("log")
-    ax.set_ylabel("Contrail CO2e (t, log scale)", color=INK_SECONDARY)
+        for label, _, colour in FUELS:
+            ax.plot(
+                month,
+                days.loc[month.index, f"co2e {label} (t)"],
+                color=colour,
+                linewidth=1.5,
+                marker="o",
+                markersize=4,
+                label=label if month is months[0] else None,
+            )
+    ticked = (dates.day == 1) | (dates.day % DAY_TICKS == 0)
+    ax.set_xticks(positions[ticked], dates.day[ticked])
+    ax.set_xlim(-1, positions.iloc[-1] + 1)
+    ax.set_ylabel("Contrail CO2e (t)", color=INK_SECONDARY)
     ax.set_title("Contrail CO2e per day and fuel", color=INK, loc="left")
-    ax.legend(frameon=False, labelcolor=INK, fontsize="small")
+    ax.legend(frameon=False, labelcolor=INK, fontsize="small", loc="upper right")
     style_axes(ax)
     return save(fig, f"{stem}_daily")
 
