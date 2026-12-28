@@ -2,11 +2,11 @@
 # Contrail impact of the flights leaving Le Bourget over a batch of days.
 # Submit from the repository root with the first day and the number of days:
 #   sbatch --job-name=contrails-20250111 scripts/slurm/contrail_impact.sbatch 2025-01-11 10
-# More options go to the script as they are, such as --scale-stand-ins.
+# More options go to the script as they are, such as --scale-stand-ins or --meem.
 # The job mostly waits for ERA5, hence one CPU. Each date of ERA5 is deleted once the batch is
 # done with it: run batches that share a date one after the other (--dependency=afterany).
 # Its log goes to output/, the maps to plots/, the results to
-# output/contrail_impact_LFPB_<first day>_<days>d.csv (in scaled/ with --scale-stand-ins).
+# output/contrail_impact_LFPB_<first day>_<days>d.csv (in a subfolder with these).
 #SBATCH --job-name=contrails
 #SBATCH --partition=slow
 #SBATCH --cpus-per-task=1

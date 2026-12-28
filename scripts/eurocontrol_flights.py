@@ -39,6 +39,10 @@ Assumptions
   under 30 t fly instead with their published masses, wing, engines and limits, and the
   others with their number of engines (see ``business_jets.py``); the results go to
   ``scaled/`` in ``output/`` and ``plots/``.
+- Soot: the nvPM emission indices come from the ICAO emissions databank, brought to cruise by
+  the T4/T2 method. With ``--meem``, they come from MEEM2, which pycontrails holds as
+  experimental, and the results go to ``meem/``, or ``scaled_meem/`` with both options.
+  Engines without data have a constant index either way.
 - Trajectories are resampled to a point a minute, as pycontrails expects; of points at the
   same time, the first is kept.
 - SAF: pycontrails' blend with Jet A-1, of more hydrogen and energy per kg, so more water
@@ -70,6 +74,7 @@ from pycontrails.core.flight import FlightPhase
 from pycontrails.datalib.ecmwf import ERA5, ERA5ARCO, ERA5ModelLevel
 from pycontrails.datalib.ecmwf.arco_era5 import open_arco_era5_model_level_data
 from pycontrails.models.cocip import Cocip
+from pycontrails.models.emissions import Emissions
 from pycontrails.models.humidity_scaling import HistogramMatching
 from pycontrails.models.ps_model import PSFlight
 from pycontrails.physics import constants, jet
@@ -129,7 +134,9 @@ HIGHLIGHT_CO2E_T = 10.0  # trajectories over this contrail CO2e are drawn in col
 PLOTS = Path(__file__).resolve().parents[1] / "plots"
 PLOT_DPI = 150
 OUTPUT = Path(__file__).resolve().parents[1] / "output"
-SCALED = "scaled"  # subfolder of the results with --scale-stand-ins
+# Subfolders of the results with --scale-stand-ins and --meem, joined with both.
+SCALED = "scaled"
+MEEM = "meem"
 
 LOG = logging.getLogger(__name__)
 
@@ -570,6 +577,7 @@ def contrail_impact(
     met: MetDataset,
     rad: MetDataset,
     performance: PSFlight,
+    emissions: Emissions,
     day_flights: pd.DataFrame,
 ) -> pd.DataFrame:
     """Run CoCiP on the flights and return their contrail impact and CO2 emitted.
@@ -582,6 +590,8 @@ def contrail_impact(
         The weather and the radiation fluxes, from `read_weather`.
     performance
         The aircraft performance model of `build_fleet`.
+    emissions
+        The emissions model.
     day_flights
         The departures of the day, for their destination.
 
@@ -600,6 +610,7 @@ def contrail_impact(
             "dt_integration": np.timedelta64(5, "m"),
             "humidity_scaling": HistogramMatching(level_type="model", product_type="reanalysis"),
             "aircraft_performance": performance,
+            "emissions": emissions,
         },
     )
     flown = cocip.eval(source=fleet)
@@ -759,8 +770,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     -------
     argparse.Namespace
         ``start``, the first day (UTC), ``days``, the number of days, ``weather``, where
-        ERA5 comes from, ``drop_weather``, whether to delete the cached ERA5, and
-        ``scale_stand_ins``, whether business jets fly with their own specifications.
+        ERA5 comes from, ``drop_weather``, whether to delete the cached ERA5,
+        ``scale_stand_ins``, whether business jets fly with their own specifications, and
+        ``meem``, whether the nvPM emissions come from MEEM2.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
@@ -787,6 +799,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="fly business jets with their published specifications, not as their stand-in",
     )
+    parser.add_argument(
+        "--meem",
+        action="store_true",
+        help="estimate the nvPM emissions with MEEM2 (experimental), not the T4/T2 method",
+    )
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
@@ -800,6 +817,7 @@ def process_day(
     area: tuple[float, float, float, float],
     weather: Weather,
     performance: PSFlight,
+    emissions: Emissions,
     impacts: list[pd.DataFrame],
     csv_path: Path,
     maps: Path,
@@ -820,6 +838,8 @@ def process_day(
         Where ERA5 comes from.
     performance
         The aircraft performance model, from `aircraft_performance`.
+    emissions
+        The emissions model.
     impacts
         The results of the days done, to which the day's are appended.
     csv_path
@@ -834,11 +854,11 @@ def process_day(
         LOG.info("%s: no flight through CoCiP", f"{day:%Y-%m-%d}")
         return
     met, rad = read_weather(day, area, weather)
-    impact = contrail_impact(fleet, met, rad, performance, day_flights)
+    impact = contrail_impact(fleet, met, rad, performance, emissions, day_flights)
     per_fuel = [name for name in impact.columns if " (" in name]
     for pct, tag in zip(SAF_BLENDS_PCT, FUEL_TAGS[1:], strict=True):
         saf_fleet = [flight.copy(fuel=SAFBlend(pct)) for flight in fleet]
-        saf_impact = contrail_impact(saf_fleet, met, rad, performance, day_flights)
+        saf_impact = contrail_impact(saf_fleet, met, rad, performance, emissions, day_flights)
         tagged = {name: name.replace(" (", f"{tag} (") for name in per_fuel}
         impact = impact.merge(
             saf_impact[["ectrl_id", *per_fuel]].rename(columns=tagged), on="ectrl_id"
@@ -870,7 +890,8 @@ def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     start, end = args.start, args.start + dt.timedelta(days=args.days)
     period = f"from {start:%Y-%m-%d} to {end - dt.timedelta(days=1):%Y-%m-%d}"
-    subfolder = SCALED if args.scale_stand_ins else ""
+    options = ((SCALED, args.scale_stand_ins), (MEEM, args.meem))
+    subfolder = "_".join(name for name, chosen in options if chosen)
     csv_path = OUTPUT / subfolder / f"contrail_impact_{AIRPORT}_{start:%Y%m%d}_{args.days}d.csv"
 
     flights = read_departures(start, end)
@@ -878,6 +899,7 @@ def main(argv: list[str] | None = None) -> None:
     points = read_trajectories(flights, start, end)
     area = weather_area(points)
     performance = aircraft_performance(scale_stand_ins=args.scale_stand_ins)
+    emissions = Emissions(use_meem=args.meem)
 
     # A job stopped by its time limit is submitted again: the days in the CSV are kept.
     impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
@@ -894,6 +916,7 @@ def main(argv: list[str] | None = None) -> None:
                 area,
                 args.weather,
                 performance,
+                emissions,
                 impacts,
                 csv_path,
                 PLOTS / subfolder,
