@@ -42,6 +42,7 @@ Assumptions
 - Soot: the nvPM emission indices come from the ICAO emissions databank, brought to cruise by
   the T4/T2 method. With ``--meem``, they come from MEEM2, which pycontrails holds as
   experimental, and the results go to ``meem/``, or ``scaled_meem/`` with both options.
+  ``--meem both`` runs both methods on the weather of each day.
   Engines without data have a constant index either way.
 - Trajectories are resampled to a point a minute, as pycontrails expects; of points at the
   same time, the first is kept.
@@ -55,6 +56,7 @@ Assumptions
 """
 
 import argparse
+import dataclasses
 import datetime as dt
 import logging
 from enum import StrEnum
@@ -137,6 +139,8 @@ OUTPUT = Path(__file__).resolve().parents[1] / "output"
 # Subfolders of the results with --scale-stand-ins and --meem, joined with both.
 SCALED = "scaled"
 MEEM = "meem"
+# Whether MEEM2 gives the nvPM emissions, in each run of a day, by the value of --meem.
+MEEM_RUNS = {"off": (False,), "only": (True,), "both": (False, True)}
 
 LOG = logging.getLogger(__name__)
 
@@ -772,7 +776,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ``start``, the first day (UTC), ``days``, the number of days, ``weather``, where
         ERA5 comes from, ``drop_weather``, whether to delete the cached ERA5,
         ``scale_stand_ins``, whether business jets fly with their own specifications, and
-        ``meem``, whether the nvPM emissions come from MEEM2.
+        ``meem``, a key of ``MEEM_RUNS``.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
@@ -801,13 +805,55 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--meem",
-        action="store_true",
-        help="estimate the nvPM emissions with MEEM2 (experimental), not the T4/T2 method",
+        nargs="?",
+        choices=["only", "both"],
+        const="only",
+        default="off",
+        help="estimate the nvPM emissions with MEEM2 (experimental), not the T4/T2 method, "
+        "or with both",
     )
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
     return args
+
+
+@dataclasses.dataclass
+class Run:
+    """The results of an emissions model over the days, and where they go."""
+
+    emissions: Emissions
+    csv_path: Path
+    maps: Path
+    impacts: list[pd.DataFrame]
+
+    def has(self, day: dt.datetime) -> bool:
+        """Return whether the results hold a day."""
+        return any(f"{day:%Y-%m-%d}" in set(impact["day"]) for impact in self.impacts)
+
+
+def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool) -> Run:
+    """Return a run, with the results of the days already in its CSV.
+
+    A job stopped by its time limit is submitted again: the days in the CSV are kept.
+
+    Parameters
+    ----------
+    csv_name
+        The name of its CSV.
+    scale_stand_ins, use_meem
+        The options of the run, which set its subfolder.
+
+    Returns
+    -------
+    Run
+        The run.
+    """
+    options = ((SCALED, scale_stand_ins), (MEEM, use_meem))
+    subfolder = "_".join(name for name, chosen in options if chosen)
+    csv_path = OUTPUT / subfolder / csv_name
+    impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
+    return Run(Emissions(use_meem=use_meem), csv_path, PLOTS / subfolder, impacts)
 
 
 def process_day(
@@ -817,14 +863,12 @@ def process_day(
     area: tuple[float, float, float, float],
     weather: Weather,
     performance: PSFlight,
-    emissions: Emissions,
-    impacts: list[pd.DataFrame],
-    csv_path: Path,
-    maps: Path,
+    runs: list[Run],
 ) -> None:
-    """Estimate the contrail impact of a day's flights, map them and save the run's CSV.
+    """Estimate the contrail impact of a day's flights, map them and save the CSVs.
 
-    CoCiP runs on the same weather on Jet A-1, then on each blend of ``SAF_BLENDS_PCT``.
+    CoCiP runs on the same weather for each run, on Jet A-1, then on each blend of
+    ``SAF_BLENDS_PCT``.
 
     Parameters
     ----------
@@ -838,14 +882,8 @@ def process_day(
         Where ERA5 comes from.
     performance
         The aircraft performance model, from `aircraft_performance`.
-    emissions
-        The emissions model.
-    impacts
-        The results of the days done, to which the day's are appended.
-    csv_path
-        The CSV of the run, written again with the day's results.
-    maps
-        Where to write the map of the day.
+    runs
+        The runs that lack the day, to which its results are added.
     """
     departure = flights["filed_off_block_time"]
     day_flights = flights[(departure >= day) & (departure < day + dt.timedelta(days=1))]
@@ -853,28 +891,31 @@ def process_day(
     if not fleet:
         LOG.info("%s: no flight through CoCiP", f"{day:%Y-%m-%d}")
         return
+    day_points = points[points["ectrl_id"].isin(day_flights["ectrl_id"])]
     met, rad = read_weather(day, area, weather)
-    impact = contrail_impact(fleet, met, rad, performance, emissions, day_flights)
-    per_fuel = [name for name in impact.columns if " (" in name]
-    for pct, tag in zip(SAF_BLENDS_PCT, FUEL_TAGS[1:], strict=True):
-        saf_fleet = [flight.copy(fuel=SAFBlend(pct)) for flight in fleet]
-        saf_impact = contrail_impact(saf_fleet, met, rad, performance, emissions, day_flights)
-        tagged = {name: name.replace(" (", f"{tag} (") for name in per_fuel}
-        impact = impact.merge(
-            saf_impact[["ectrl_id", *per_fuel]].rename(columns=tagged), on="ectrl_id"
-        )
-    impact = impact.merge(day_flights[["ectrl_id", "actual_distance_flown_nm"]], on="ectrl_id")
-    impact["distance (km)"] = impact.pop("actual_distance_flown_nm") * NM_TO_KM
+    for run in runs:
+        impact = contrail_impact(fleet, met, rad, performance, run.emissions, day_flights)
+        per_fuel = [name for name in impact.columns if " (" in name]
+        for pct, tag in zip(SAF_BLENDS_PCT, FUEL_TAGS[1:], strict=True):
+            saf_fleet = [flight.copy(fuel=SAFBlend(pct)) for flight in fleet]
+            saf_impact = contrail_impact(
+                saf_fleet, met, rad, performance, run.emissions, day_flights
+            )
+            tagged = {name: name.replace(" (", f"{tag} (") for name in per_fuel}
+            impact = impact.merge(
+                saf_impact[["ectrl_id", *per_fuel]].rename(columns=tagged), on="ectrl_id"
+            )
+        impact = impact.merge(day_flights[["ectrl_id", "actual_distance_flown_nm"]], on="ectrl_id")
+        impact["distance (km)"] = impact.pop("actual_distance_flown_nm") * NM_TO_KM
+        log_impact(impact, f"{day:%Y-%m-%d}")
+        LOG.info("Map saved to %s", plot_trajectories(day_points, impact, day, run.maps))
+        run.impacts.append(impact.assign(day=f"{day:%Y-%m-%d}"))
+        # Saved after each day, so that a failure keeps the days done.
+        save_impact(pd.concat(run.impacts, ignore_index=True), run.csv_path)
+        LOG.info("Results of the days done saved to %s", run.csv_path)
     # Closed, so that deleting the cached files frees their space.
     met.data.close()
     rad.data.close()
-    log_impact(impact, f"{day:%Y-%m-%d}")
-    day_points = points[points["ectrl_id"].isin(day_flights["ectrl_id"])]
-    LOG.info("Map saved to %s", plot_trajectories(day_points, impact, day, maps))
-    impacts.append(impact.assign(day=f"{day:%Y-%m-%d}"))
-    # Saved after each day, so that a failure keeps the days done.
-    save_impact(pd.concat(impacts, ignore_index=True), csv_path)
-    LOG.info("Results of the days done saved to %s", csv_path)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -890,48 +931,37 @@ def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     start, end = args.start, args.start + dt.timedelta(days=args.days)
     period = f"from {start:%Y-%m-%d} to {end - dt.timedelta(days=1):%Y-%m-%d}"
-    options = ((SCALED, args.scale_stand_ins), (MEEM, args.meem))
-    subfolder = "_".join(name for name, chosen in options if chosen)
-    csv_path = OUTPUT / subfolder / f"contrail_impact_{AIRPORT}_{start:%Y%m%d}_{args.days}d.csv"
+    csv_name = f"contrail_impact_{AIRPORT}_{start:%Y%m%d}_{args.days}d.csv"
+    runs = [
+        open_run(csv_name, scale_stand_ins=args.scale_stand_ins, use_meem=use_meem)
+        for use_meem in MEEM_RUNS[args.meem]
+    ]
 
     flights = read_departures(start, end)
     log_summary(flights, period)
     points = read_trajectories(flights, start, end)
     area = weather_area(points)
     performance = aircraft_performance(scale_stand_ins=args.scale_stand_ins)
-    emissions = Emissions(use_meem=args.meem)
 
-    # A job stopped by its time limit is submitted again: the days in the CSV are kept.
-    impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
-    days_done = set(impacts[0]["day"]) if impacts else set()
     for offset in range(args.days):
         day = start + dt.timedelta(days=offset)
-        if f"{day:%Y-%m-%d}" in days_done:
-            LOG.info("%s: already in %s", f"{day:%Y-%m-%d}", csv_path)
+        if to_do := [run for run in runs if not run.has(day)]:
+            process_day(day, flights, points, area, args.weather, performance, to_do)
         else:
-            process_day(
-                day,
-                flights,
-                points,
-                area,
-                args.weather,
-                performance,
-                emissions,
-                impacts,
-                csv_path,
-                PLOTS / subfolder,
-            )
+            LOG.info("%s: already done", f"{day:%Y-%m-%d}")
         if args.drop_weather:
             # The next day needs this day's next date only.
             drop_weather(day, area, args.weather)
     if args.drop_weather:
         drop_weather(end, area, args.weather)
 
-    if impacts:
-        log_impact(
-            pd.concat(impacts, ignore_index=True).sort_values("ef (J)", ascending=False),
-            period,
-        )
+    for run in runs:
+        if run.impacts:
+            LOG.info("Results of %s", run.csv_path)
+            log_impact(
+                pd.concat(run.impacts, ignore_index=True).sort_values("ef (J)", ascending=False),
+                period,
+            )
 
 
 if __name__ == "__main__":
