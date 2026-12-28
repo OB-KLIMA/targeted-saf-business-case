@@ -34,8 +34,11 @@ Assumptions
   G550 (``GLF5``, 41 t maximum take-off mass). Each business jet flies as the model's type
   nearest in maximum take-off mass: ``GLF5`` from about 30 t, otherwise the Embraer 135
   (``E135``, 20 t). Light jets are then heavier than they are, which overstates their fuel
-  burn. The emissions keep the engines of the actual type. Types without a proxy are left
-  out.
+  burn, and three-engine jets fly with two engines. The emissions keep the engines of the
+  actual type. Types without a proxy are left out. With ``--scale-stand-ins``, the jets
+  under 30 t fly instead with their published masses, wing, engines and limits, and the
+  others with their number of engines (see ``business_jets.py``); the results go to
+  ``scaled/`` in ``output/`` and ``plots/``.
 - Trajectories are resampled to a point a minute, as pycontrails expects; of points at the
   same time, the first is kept.
 - SAF: pycontrails' blend with Jet A-1, of more hydrogen and energy per kg, so more water
@@ -58,6 +61,7 @@ import cartopy.crs as ccrs
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from business_jets import business_jet_params
 from dotenv import load_dotenv
 from piaf_datalake.client import traffic
 from pycontrails import Flight, MetDataset, SAFBlend
@@ -125,6 +129,7 @@ HIGHLIGHT_CO2E_T = 10.0  # trajectories over this contrail CO2e are drawn in col
 PLOTS = Path(__file__).resolve().parents[1] / "plots"
 PLOT_DPI = 150
 OUTPUT = Path(__file__).resolve().parents[1] / "output"
+SCALED = "scaled"  # subfolder of the results with --scale-stand-ins
 
 LOG = logging.getLogger(__name__)
 
@@ -349,6 +354,29 @@ def read_trajectories(flights: pd.DataFrame, start: dt.datetime, end: dt.datetim
     return points
 
 
+def aircraft_performance(*, scale_stand_ins: bool) -> PSFlight:
+    """Return the Poll-Schumann model, extended to business jets.
+
+    Parameters
+    ----------
+    scale_stand_ins
+        Whether business jets fly with their own specifications, from `business_jet_params`,
+        instead of as their ``PS_PROXY``.
+
+    Returns
+    -------
+    pycontrails.models.ps_model.PSFlight
+        The aircraft performance model.
+    """
+    performance = PSFlight()
+    jets = business_jet_params() if scale_stand_ins else {}
+    performance.aircraft_engine_params = {**performance.aircraft_engine_params, **jets}
+    # Copies: pycontrails shares these dictionaries between its models.
+    proxies = {ac_type: proxy for ac_type, proxy in PS_PROXY.items() if ac_type not in jets}
+    performance.synonym_dict = {**performance.synonym_dict, **proxies}
+    return performance
+
+
 def build_fleet(
     day_flights: pd.DataFrame, points: pd.DataFrame, performance: PSFlight
 ) -> list[Flight]:
@@ -361,7 +389,7 @@ def build_fleet(
     points
         Their trajectory points, from `read_trajectories`.
     performance
-        The aircraft performance model, with ``PS_PROXY`` among its synonyms.
+        The aircraft performance model, from `aircraft_performance`.
 
     Returns
     -------
@@ -655,11 +683,13 @@ def save_impact(impact: pd.DataFrame, path: Path) -> None:
     path
         The CSV file to write, replaced if it exists.
     """
-    path.parent.mkdir(exist_ok=True)
+    path.parent.mkdir(parents=True, exist_ok=True)
     impact.to_csv(path, index=False)
 
 
-def plot_trajectories(points: pd.DataFrame, impact: pd.DataFrame, day: dt.datetime) -> Path:
+def plot_trajectories(
+    points: pd.DataFrame, impact: pd.DataFrame, day: dt.datetime, folder: Path
+) -> Path:
     """Save the map of a day's trajectories, those over ``HIGHLIGHT_CO2E_T`` in colour.
 
     Parameters
@@ -670,11 +700,13 @@ def plot_trajectories(points: pd.DataFrame, impact: pd.DataFrame, day: dt.dateti
         Their contrail impact, from `contrail_impact`.
     day
         The day, for the title and the file name.
+    folder
+        Where to write the map.
 
     Returns
     -------
     pathlib.Path
-        The PNG file written in ``PLOTS``.
+        The PNG file written.
     """
     highlighted = impact[impact["co2e (t)"] > HIGHLIGHT_CO2E_T].set_index("ectrl_id")
     tracks = points.sort_values("sequence_number").groupby("ectrl_id")
@@ -708,8 +740,8 @@ def plot_trajectories(points: pd.DataFrame, impact: pd.DataFrame, day: dt.dateti
         f"Flights from {AIRPORT}, {day:%Y-%m-%d}: {len(highlighted)} of {len(impact)} "
         f"over {HIGHLIGHT_CO2E_T:g} t CO2e of contrails"
     )
-    PLOTS.mkdir(exist_ok=True)
-    path = PLOTS / f"trajectories_{AIRPORT}_{day:%Y%m%d}.png"
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"trajectories_{AIRPORT}_{day:%Y%m%d}.png"
     fig.savefig(path, dpi=PLOT_DPI)
     plt.close(fig)
     return path
@@ -727,7 +759,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     -------
     argparse.Namespace
         ``start``, the first day (UTC), ``days``, the number of days, ``weather``, where
-        ERA5 comes from, and ``drop_weather``, whether to delete the cached ERA5.
+        ERA5 comes from, ``drop_weather``, whether to delete the cached ERA5, and
+        ``scale_stand_ins``, whether business jets fly with their own specifications.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
@@ -749,6 +782,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="delete each date of cached ERA5 once no day left in the run needs it",
     )
+    parser.add_argument(
+        "--scale-stand-ins",
+        action="store_true",
+        help="fly business jets with their published specifications, not as their stand-in",
+    )
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
@@ -764,6 +802,7 @@ def process_day(
     performance: PSFlight,
     impacts: list[pd.DataFrame],
     csv_path: Path,
+    maps: Path,
 ) -> None:
     """Estimate the contrail impact of a day's flights, map them and save the run's CSV.
 
@@ -780,11 +819,13 @@ def process_day(
     weather
         Where ERA5 comes from.
     performance
-        The aircraft performance model, with ``PS_PROXY`` among its synonyms.
+        The aircraft performance model, from `aircraft_performance`.
     impacts
         The results of the days done, to which the day's are appended.
     csv_path
         The CSV of the run, written again with the day's results.
+    maps
+        Where to write the map of the day.
     """
     departure = flights["filed_off_block_time"]
     day_flights = flights[(departure >= day) & (departure < day + dt.timedelta(days=1))]
@@ -809,7 +850,7 @@ def process_day(
     rad.data.close()
     log_impact(impact, f"{day:%Y-%m-%d}")
     day_points = points[points["ectrl_id"].isin(day_flights["ectrl_id"])]
-    LOG.info("Map saved to %s", plot_trajectories(day_points, impact, day))
+    LOG.info("Map saved to %s", plot_trajectories(day_points, impact, day, maps))
     impacts.append(impact.assign(day=f"{day:%Y-%m-%d}"))
     # Saved after each day, so that a failure keeps the days done.
     save_impact(pd.concat(impacts, ignore_index=True), csv_path)
@@ -829,14 +870,14 @@ def main(argv: list[str] | None = None) -> None:
     load_dotenv()
     start, end = args.start, args.start + dt.timedelta(days=args.days)
     period = f"from {start:%Y-%m-%d} to {end - dt.timedelta(days=1):%Y-%m-%d}"
-    csv_path = OUTPUT / f"contrail_impact_{AIRPORT}_{start:%Y%m%d}_{args.days}d.csv"
+    subfolder = SCALED if args.scale_stand_ins else ""
+    csv_path = OUTPUT / subfolder / f"contrail_impact_{AIRPORT}_{start:%Y%m%d}_{args.days}d.csv"
 
     flights = read_departures(start, end)
     log_summary(flights, period)
     points = read_trajectories(flights, start, end)
     area = weather_area(points)
-    performance = PSFlight()
-    performance.synonym_dict.update(PS_PROXY)
+    performance = aircraft_performance(scale_stand_ins=args.scale_stand_ins)
 
     # A job stopped by its time limit is submitted again: the days in the CSV are kept.
     impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
@@ -846,7 +887,17 @@ def main(argv: list[str] | None = None) -> None:
         if f"{day:%Y-%m-%d}" in days_done:
             LOG.info("%s: already in %s", f"{day:%Y-%m-%d}", csv_path)
         else:
-            process_day(day, flights, points, area, args.weather, performance, impacts, csv_path)
+            process_day(
+                day,
+                flights,
+                points,
+                area,
+                args.weather,
+                performance,
+                impacts,
+                csv_path,
+                PLOTS / subfolder,
+            )
         if args.drop_weather:
             # The next day needs this day's next date only.
             drop_weather(day, area, args.weather)
