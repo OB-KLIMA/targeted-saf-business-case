@@ -6,10 +6,10 @@ and logs their count per day, their aircraft types and destinations. For each da
 the actual trajectories through CoCiP (pycontrails) on ERA5, burning Jet A-1 and again
 burning each blend of ``SAF_BLENDS_PCT`` % SAF, logs the energy forcing, its CO2 equivalent,
 the CO2 emitted and the nvPM emission indices averaged over the cruise per flight, and
-saves a map of the trajectories to ``plots/``. The results per flight of every day go to a
-single CSV in ``output/``, written again after each day. Run again with the same arguments,
-the script skips the days already in that CSV, so a job stopped by its time limit resumes
-where it was.
+saves a map of the trajectories to ``plots/original/``. The results per flight of every day
+go to a single CSV in ``output/original/``, written again after each day. Run again with the
+same arguments, the script skips the days already in that CSV, so a job stopped by its time
+limit resumes where it was.
 
 Run with ``uv run python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10``; the
 Slurm jobs of ``scripts/slurm/`` run it on the cluster. ``--weather cds`` reads ERA5 from
@@ -41,7 +41,8 @@ Assumptions
   ``scaled/`` in ``output/`` and ``plots/``.
 - Soot: the nvPM emission indices come from the ICAO emissions databank, brought to cruise by
   the T4/T2 method. With ``--meem``, they come from MEEM2, which pycontrails holds as
-  experimental, and the results go to ``meem/``, or ``scaled_meem/`` with both options.
+  experimental, and the results go to ``original_meem/``, or ``scaled_meem/`` with both
+  options.
   ``--meem both`` runs both methods on the weather of each day.
   Engines without data have a constant index either way.
 - Trajectories are resampled to a point a minute, as pycontrails expects; of points at the
@@ -136,9 +137,10 @@ HIGHLIGHT_CO2E_T = 10.0  # trajectories over this contrail CO2e are drawn in col
 PLOTS = Path(__file__).resolve().parents[1] / "plots"
 PLOT_DPI = 150
 OUTPUT = Path(__file__).resolve().parents[1] / "output"
-# Subfolders of the results with --scale-stand-ins and --meem, joined with both.
+# Subfolders of the results, without and with --scale-stand-ins, and their suffix with --meem.
+ORIGINAL = "original"
 SCALED = "scaled"
-MEEM = "meem"
+MEEM_SUFFIX = "_meem"
 # Whether MEEM2 gives the nvPM emissions, in each run of a day, by the value of --meem.
 MEEM_RUNS = {"off": (False,), "only": (True,), "both": (False, True)}
 
@@ -849,8 +851,7 @@ def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool) -> Run:
     Run
         The run.
     """
-    options = ((SCALED, scale_stand_ins), (MEEM, use_meem))
-    subfolder = "_".join(name for name, chosen in options if chosen)
+    subfolder = (SCALED if scale_stand_ins else ORIGINAL) + (MEEM_SUFFIX if use_meem else "")
     csv_path = OUTPUT / subfolder / csv_name
     impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
     return Run(Emissions(use_meem=use_meem), csv_path, PLOTS / subfolder, impacts)

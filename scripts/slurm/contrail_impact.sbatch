@@ -5,8 +5,8 @@
 # More options go to the script as they are, such as --scale-stand-ins or --meem both.
 # The job mostly waits for ERA5, hence one CPU. Each date of ERA5 is deleted once the batch is
 # done with it: run batches that share a date one after the other (--dependency=afterany).
-# Its log goes to output/, the maps to plots/, the results to
-# output/contrail_impact_LFPB_<first day>_<days>d.csv (in a subfolder with these).
+# Its log goes to output/, the maps to plots/original/, the results to
+# output/original/contrail_impact_LFPB_<first day>_<days>d.csv (other subfolders with these).
 #SBATCH --job-name=contrails
 #SBATCH --partition=slow
 #SBATCH --cpus-per-task=1

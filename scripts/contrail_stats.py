@@ -1,12 +1,12 @@
 """Basic statistics of a run of ``eurocontrol_flights.py``: contrail impact on Jet A-1 and SAF.
 
-Reads the CSVs of a run (all those in ``output/`` by default), logs the totals per month,
-per fuel, per day and per aircraft type, and how concentrated the contrail impact is on a
-few flights, and saves six figures to ``plots/``: the contrail CO2e per day and fuel, the
-share of the impact by share of flights, the SAF reduction of each flight's contrail CO2e
-against that of its nvPM number in cruise, the contrail benefit of 50 % SAF by SAF
-allocated, best flights first, the change of the contrail EF by share of flights getting
-SAF, for each blend within the same SAF, and the change of the contrail EF, the nvPM
+Reads the CSVs of a run (all those in ``output/original/`` by default), logs the totals per
+month, per fuel, per day and per aircraft type, and how concentrated the contrail impact is
+on a few flights, and saves six figures to the same subfolder of ``plots/``: the contrail
+CO2e per day and fuel, the share of the impact by share of flights, the SAF reduction of each
+flight's contrail CO2e against that of its nvPM number in cruise, the contrail benefit of 50
+% SAF by SAF allocated, best flights first, the change of the contrail EF by share of flights
+getting SAF, for each blend within the same SAF, and the change of the contrail EF, the nvPM
 emissions and the fuel with the blend.
 
 The benefit of a SAF blend to a flight is the contrail CO2e it saves against Jet A-1; the
@@ -34,6 +34,7 @@ from pycontrails import JetA
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "output"
+DEFAULT_FOLDER = "original"  # subfolder of OUTPUT, as eurocontrol_flights.py names them
 CSV_PATTERN = "contrail_impact_*.csv"  # the CSVs that eurocontrol_flights.py writes
 PLOTS = ROOT / "plots"
 PLOT_DPI = 150
@@ -491,15 +492,15 @@ def save(fig: plt.Figure, name: str) -> Path:
     fig
         The figure.
     name
-        The file name, without extension.
+        The path in ``PLOTS``, without extension.
 
     Returns
     -------
     pathlib.Path
         The PNG written.
     """
-    PLOTS.mkdir(exist_ok=True)
     path = PLOTS / f"{name}.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=PLOT_DPI)
     plt.close(fig)
     return path
@@ -852,8 +853,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "csv",
         nargs="*",
         type=Path,
-        default=sorted(OUTPUT.glob(CSV_PATTERN)),
-        help=f"CSVs of a run, read as one (default: output/{CSV_PATTERN})",
+        help=f"CSVs of a run, read as one (default: {CSV_PATTERN} in the folder)",
+    )
+    parser.add_argument(
+        "--folder",
+        default=DEFAULT_FOLDER,
+        help="subfolder of output/ to read without CSVs, such as scaled or scaled_meem "
+        "(default: %(default)s)",
     )
     parser.add_argument(
         "--name",
@@ -861,8 +867,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "else the first and last days)",
     )
     args = parser.parse_args(argv)
+    args.csv = args.csv or sorted((OUTPUT / args.folder).glob(CSV_PATTERN))
     if not args.csv:
-        parser.error(f"no CSV given and none in {OUTPUT} matches {CSV_PATTERN}")
+        parser.error(f"no CSV given and none in {OUTPUT / args.folder} matches {CSV_PATTERN}")
+    if len({path.resolve().parent for path in args.csv}) > 1:
+        parser.error("the CSVs come from several folders: they hold the same flights")
     return args
 
 
@@ -877,11 +886,12 @@ def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     impact = pd.concat([read_impact(path) for path in args.csv], ignore_index=True)
-    stem = args.name or (
+    name = args.name or (
         args.csv[0].stem
         if len(args.csv) == 1
         else f"contrail_impact_{impact['day'].min()}_{impact['day'].max()}"
     )
+    stem = f"{args.csv[0].resolve().parent.name}/{name}"
     days = daily_totals(impact)
     LOG.info(
         "%s: %d flights over %d days, %d with persistent contrails",
