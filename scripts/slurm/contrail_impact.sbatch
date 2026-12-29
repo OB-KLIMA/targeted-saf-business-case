@@ -5,14 +5,15 @@
 # More options go to the script as they are, such as --scale-stand-ins or --meem both.
 # The job mostly waits for ERA5, hence one CPU. Each date of ERA5 is deleted once the batch is
 # done with it: run batches that share a date one after the other (--dependency=afterany).
-# Its log goes to output/, the maps to plots/original/, the results to
-# output/original/contrail_impact_LFPB_<first day>_<days>d.csv (other subfolders with these).
+# The maps go to plots/original/, the results to
+# output/original/contrail_impact_LFPB_<first day>_<days>d.csv (other subfolders with these
+# options), the log to output/slurm/, which Slurm does not create: mkdir -p output/slurm.
 #SBATCH --job-name=contrails
 #SBATCH --partition=slow
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=12G
 #SBATCH --time=4-00:00:00
-#SBATCH --output=output/slurm-%x-%j.log
+#SBATCH --output=output/slurm/%x-%j.log
 
 set -euo pipefail
 if [[ $# -lt 2 ]]; then
