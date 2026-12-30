@@ -2,12 +2,13 @@
 
 Reads the CSVs of a run (all those in ``output/original/`` by default), logs the totals per
 month, per fuel, per day and per aircraft type, and how concentrated the contrail impact is
-on a few flights, and saves six figures to the same subfolder of ``plots/``: the contrail
+on a few flights, and saves seven figures to the same subfolder of ``plots/``: the contrail
 CO2e per day and fuel, the share of the impact by share of flights, the SAF reduction of each
 flight's contrail CO2e against that of its nvPM number in cruise, the contrail benefit of 50
 % SAF by SAF allocated, best flights first, the change of the contrail EF by share of flights
-getting SAF, for each blend within the same SAF, and the change of the contrail EF, the nvPM
-emissions and the fuel with the blend.
+getting SAF, for each blend within the same SAF, the benefit of 50 % SAF on the best days
+against the best flights, and the change of the contrail EF, the nvPM emissions and the fuel
+with the blend.
 
 The benefit of a SAF blend to a flight is the contrail CO2e it saves against Jet A-1; the
 SAF it takes is the blend's share of the fuel burnt, from the CO2 emitted and the CO2 per kg
@@ -16,7 +17,9 @@ saving of SAF.
 
 With SAF making ``SAF_USAGE_SHARE`` of all the fuel, the script compares a blend of that
 share on every flight with the same SAF on the flights of best benefit per tonne of SAF, as
-a 30 %, 50 %, 70 % or 100 % blend: the targeted SAF service against spreading the SAF.
+a 30 %, 50 %, 70 % or 100 % blend: the targeted SAF service against spreading the SAF. It then
+puts the blend on every flight of the best days instead, which is simpler to run at an airport,
+and compares it with as much SAF on the best flights.
 
 Run with ``uv run python scripts/contrail_stats.py`` or with the paths of some CSVs, such as
 the batches of a month, read as one run.
@@ -85,6 +88,8 @@ BLEND_VARIABLES = (
 )
 # SAF shares of all the fuel burnt marked on the curves of the EF change, the largest last.
 BUDGET_SHARES = (0.01, 0.02, SAF_USAGE_SHARE)
+DAYS_COLOUR = "#f47230"  # targeting by day, against the blue of targeting by flight
+LABELLED_DAYS = 3  # best days named on the plot of targeting by day
 
 LOG = logging.getLogger(__name__)
 
@@ -473,6 +478,71 @@ def compare_usage(impact: pd.DataFrame) -> pd.DataFrame:
     return usage
 
 
+def best_days(impact: pd.DataFrame, tag: str, share: float, budget: float) -> pd.DataFrame:
+    """Return the days of best benefit per tonne of SAF that a blend fuels within a budget.
+
+    Every flight of a day gets the blend, those that lose included.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+    tag
+        The tag of the blend's columns.
+    share
+        The SAF share of the blend.
+    budget
+        The SAF available, in tonnes; whole days, until the next one would exceed it.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per day, best benefit per tonne of SAF first: the flights, the SAF, the benefit
+        and the benefit per tonne of SAF.
+    """
+    by_day = blend_benefit(impact, tag, share).groupby("day")
+    days = by_day[["saf (t)", "benefit (t)"]].sum()
+    days.insert(0, "flights", by_day.size())
+    days["benefit per saf (t/t)"] = days["benefit (t)"] / days["saf (t)"]
+    ranked = days.sort_values("benefit per saf (t/t)", ascending=False)
+    return ranked[ranked["saf (t)"].cumsum() <= budget]
+
+
+def compare_days(impact: pd.DataFrame) -> pd.DataFrame:
+    """Compare SAF on every flight of the best days with as much SAF on the best flights.
+
+    The SAF available is that of a ``SAF_USAGE_SHARE`` blend on every flight.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per blend of ``TARGETED_BLENDS``: the days and flights getting SAF, the SAF, the
+        contrail CO2e saved, per tonne of SAF, that saved by as much SAF on the best flights,
+        and the first as a share of the second.
+    """
+    budget = usage_budget(impact)
+    rows = {}
+    for tag, share in TARGETED_BLENDS:
+        days = best_days(impact, tag, share, budget)
+        saf, saved = days["saf (t)"].sum(), days["benefit (t)"].sum()
+        by_flight = best_flights(impact, tag, share, saf)["benefit (t)"].sum()
+        rows[f"{PERCENT * share:g} % blend on the best days"] = {
+            "days": len(days),
+            "flights": days["flights"].sum(),
+            "saf (t)": saf,
+            "co2e saved (t)": saved,
+            "saved per saf (t/t)": saved / saf,
+            "best flights: co2e saved (t)": by_flight,
+            "saved vs best flights (%)": PERCENT * saved / by_flight,
+        }
+    return pd.DataFrame(rows).T.astype({"days": int, "flights": int})
+
+
 def style_axes(ax: plt.Axes) -> None:
     """Make the grid and axes recessive."""
     ax.grid(axis="y", color=GRID, linewidth=0.8)
@@ -790,6 +860,77 @@ def plot_ef_change(impact: pd.DataFrame, stem: str) -> Path:
     return save(fig, f"{stem}_ef_change")
 
 
+def plot_days(impact: pd.DataFrame, stem: str) -> Path:
+    """Plot the contrail benefit of 50 % SAF by SAF allocated, on the best days or flights.
+
+    Up to the SAF of a ``SAF_USAGE_SHARE`` blend on every flight, whose own benefit is a
+    dotted line. A marker per day, the ``LABELLED_DAYS`` best named.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    budget = usage_budget(impact)
+    days = best_days(impact, SAF50, SAF50_SHARE, budget)
+    flights = best_flights(impact, SAF50, SAF50_SHARE, budget)
+    fig, ax = plt.subplots(figsize=(7, 5), layout="constrained")
+    for ranked, colour, marker, label in (
+        (flights, COLOURS["50 % SAF"], None, f"Best flights: {len(flights)}"),
+        (days, DAYS_COLOUR, "o", f"Best days: {len(days)}, {days['flights'].sum()} flights"),
+    ):
+        saf = np.concatenate([[0.0], ranked["saf (t)"].cumsum().to_numpy()])
+        saved = np.concatenate([[0.0], ranked["benefit (t)"].cumsum().to_numpy()])
+        ax.plot(saf, saved, color=colour, linewidth=2, marker=marker, markevery=slice(1, None))
+        ax.annotate(
+            f"{label}, {saved[-1]:.0f} t",
+            (saf[-1], saved[-1]),
+            xytext=(0, 8),
+            textcoords="offset points",
+            ha="right",
+            color=INK,
+            fontsize="small",
+        )
+    totals = days[["saf (t)", "benefit (t)"]].cumsum().head(LABELLED_DAYS)
+    for day, (saf_t, saved_t) in zip(totals.index, totals.to_numpy(), strict=True):
+        ax.annotate(
+            f"{pd.Timestamp(day):%-d %b}",
+            (saf_t, saved_t),
+            xytext=(6, -10),
+            textcoords="offset points",
+            color=INK_SECONDARY,
+            fontsize="x-small",
+        )
+    spread = blend_benefit(impact, USAGE_BLEND, SAF_USAGE_SHARE)["benefit (t)"].sum()
+    ax.axhline(spread, color=INK_SECONDARY, linewidth=1, linestyle=":")
+    ax.annotate(
+        f"{PERCENT * SAF_USAGE_SHARE:g} % blend on every flight: {spread:.0f} t",
+        (budget, spread),
+        xytext=(0, 5),
+        textcoords="offset points",
+        ha="right",
+        color=INK_SECONDARY,
+        fontsize="small",
+    )
+    ax.set_xlim(0, (1 + MARGIN / 2) * budget)
+    ax.set_ylim(0, None)
+    ax.set_xlabel(
+        f"SAF allocated, up to {PERCENT * SAF_USAGE_SHARE:g} % of all the fuel (t)",
+        color=INK_SECONDARY,
+    )
+    ax.set_ylabel("Contrail CO2e saved (t)", color=INK_SECONDARY)
+    ax.set_title("50 % SAF on the best days or on the best flights", color=INK, loc="left")
+    style_axes(ax)
+    return save(fig, f"{stem}_saf50_days")
+
+
 def plot_blend_changes(changes: pd.DataFrame, stem: str) -> Path:
     """Plot the change of the contrail EF, the nvPM emissions and the fuel with the blend.
 
@@ -926,12 +1067,21 @@ def main(argv: list[str] | None = None) -> None:
         PERCENT * SAF_USAGE_SHARE,
         usage.round(2).to_string(),
     )
+    LOG.info(
+        "The same SAF on every flight of the best days\n%s\n",
+        compare_days(impact).round(2).to_string(),
+    )
+    LOG.info(
+        "Best days for the 50 %% blend\n%s\n",
+        best_days(impact, SAF50, SAF50_SHARE, usage_budget(impact)).round(2).to_string(),
+    )
     for path in (
         plot_daily(days, stem),
         plot_concentration(impact, stem),
         plot_reduction(impact, stem),
         plot_targeting(benefit, usage, stem),
         plot_ef_change(impact, stem),
+        plot_days(impact, stem),
         plot_blend_changes(changes, stem),
     ):
         LOG.info("Figure saved to %s", path)
