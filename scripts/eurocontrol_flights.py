@@ -1,6 +1,6 @@
 """Contrail impact of the business-jet flights leaving an airport, from EUROCONTROL data.
 
-The script version of ``notebooks/eurocontrol_flights.ipynb``, over several days. It reads
+``notebooks/eurocontrol_flights.ipynb`` walks through it on one day. The script reads
 the EUROCONTROL ADRR flights that left ``AIRPORT`` over the days from the PIAF data lake,
 and logs their count per day, their aircraft types and destinations. For each day, it runs
 the actual trajectories through CoCiP (pycontrails) on ERA5, burning Jet A-1 and again
