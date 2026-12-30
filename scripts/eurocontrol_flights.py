@@ -39,6 +39,8 @@ Assumptions
   under 30 t fly instead with their published masses, wing, engines and limits, and the
   others with their number of engines (see ``business_jets.py``); the results go to
   ``scaled/`` in ``output/`` and ``plots/``.
+- Fuel burnt below the weather's lowest level, some 20,000 ft: from the temperature of the
+  standard atmosphere, without wind.
 - Soot: the nvPM emission indices come from the ICAO emissions databank, brought to cruise by
   the T4/T2 method. With ``--meem``, they come from MEEM2, which pycontrails holds as
   experimental, and the results go to ``original_meem/``, or ``scaled_meem/`` with both
@@ -381,7 +383,10 @@ def aircraft_performance(*, scale_stand_ins: bool) -> PSFlight:
     pycontrails.models.ps_model.PSFlight
         The aircraft performance model.
     """
-    performance = PSFlight()
+    # The weather starts at some 20,000 ft: without these, the fuel burnt below is left out.
+    performance = PSFlight(
+        fill_low_altitude_with_isa_temperature=True, fill_low_altitude_with_zero_wind=True
+    )
     jets = business_jet_params() if scale_stand_ins else {}
     performance.aircraft_engine_params = {**performance.aircraft_engine_params, **jets}
     # Copies: pycontrails shares these dictionaries between its models.
