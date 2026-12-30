@@ -782,8 +782,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     argparse.Namespace
         ``start``, the first day (UTC), ``days``, the number of days, ``weather``, where
         ERA5 comes from, ``drop_weather``, whether to delete the cached ERA5,
-        ``scale_stand_ins``, whether business jets fly with their own specifications, and
-        ``meem``, a key of ``MEEM_RUNS``.
+        ``scale_stand_ins``, whether business jets fly with their own specifications,
+        ``meem``, a key of ``MEEM_RUNS``, and ``folder_suffix``, added to the subfolder.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
@@ -819,6 +819,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="estimate the nvPM emissions with MEEM2 (experimental), not the T4/T2 method, "
         "or with both",
     )
+    parser.add_argument(
+        "--folder-suffix",
+        default="",
+        help="added to the subfolder of the results, to keep those of an earlier run",
+    )
     args = parser.parse_args(argv)
     if args.days < 1:
         parser.error("--days must be at least 1")
@@ -839,7 +844,7 @@ class Run:
         return any(f"{day:%Y-%m-%d}" in set(impact["day"]) for impact in self.impacts)
 
 
-def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool) -> Run:
+def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool, suffix: str) -> Run:
     """Return a run, with the results of the days already in its CSV.
 
     A job stopped by its time limit is submitted again: the days in the CSV are kept.
@@ -850,6 +855,8 @@ def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool) -> Run:
         The name of its CSV.
     scale_stand_ins, use_meem
         The options of the run, which set its subfolder.
+    suffix
+        Added to the subfolder.
 
     Returns
     -------
@@ -857,6 +864,7 @@ def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool) -> Run:
         The run.
     """
     subfolder = (SCALED if scale_stand_ins else ORIGINAL) + (MEEM_SUFFIX if use_meem else "")
+    subfolder += suffix
     csv_path = OUTPUT / subfolder / csv_name
     impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
     return Run(Emissions(use_meem=use_meem), csv_path, PLOTS / subfolder, impacts)
@@ -939,7 +947,12 @@ def main(argv: list[str] | None = None) -> None:
     period = f"from {start:%Y-%m-%d} to {end - dt.timedelta(days=1):%Y-%m-%d}"
     csv_name = f"contrail_impact_{AIRPORT}_{start:%Y%m%d}_{args.days}d.csv"
     runs = [
-        open_run(csv_name, scale_stand_ins=args.scale_stand_ins, use_meem=use_meem)
+        open_run(
+            csv_name,
+            scale_stand_ins=args.scale_stand_ins,
+            use_meem=use_meem,
+            suffix=args.folder_suffix,
+        )
         for use_meem in MEEM_RUNS[args.meem]
     ]
 
