@@ -2,13 +2,13 @@
 
 Reads the CSVs of a run (all those in ``output/original/`` by default), logs the totals per
 month, per fuel, per day and per aircraft type, and how concentrated the contrail impact is
-on a few flights, and saves seven figures to the same subfolder of ``plots/``: the contrail
+on a few flights, and saves eight figures to the same subfolder of ``plots/``: the contrail
 CO2e per day and fuel, the share of the impact by share of flights, the SAF reduction of each
 flight's contrail CO2e against that of its nvPM number in cruise, the contrail benefit of 50
 % SAF by SAF allocated, best flights first, the change of the contrail EF by share of flights
 getting SAF, for each blend within the same SAF, the benefit of 50 % SAF on the best days
-against the best flights, and the change of the contrail EF, the nvPM emissions and the fuel
-with the blend.
+against the best flights, the SAF that the best flights take per flight, day and week, and the
+change of the contrail EF, the nvPM emissions and the fuel with the blend.
 
 The benefit of a SAF blend to a flight is the contrail CO2e it saves against Jet A-1; the
 SAF it takes is the blend's share of the fuel burnt, from the CO2 emitted and the CO2 per kg
@@ -32,6 +32,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.ticker import MaxNLocator
 from pycontrails import JetA
 
 
@@ -90,6 +91,8 @@ BLEND_VARIABLES = (
 BUDGET_SHARES = (0.01, 0.02, SAF_USAGE_SHARE)
 DAYS_COLOUR = "#f47230"  # targeting by day, against the blue of targeting by flight
 LABELLED_DAYS = 3  # best days named on the plot of targeting by day
+SAF_BINS_T = {"flight": 0.5, "day": 1.0, "week": 5.0}  # bin widths of the SAF histograms
+DAYS_PER_WEEK = 7
 
 LOG = logging.getLogger(__name__)
 
@@ -543,6 +546,64 @@ def compare_days(impact: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows).T.astype({"days": int, "flights": int})
 
 
+def saf_supplied(impact: pd.DataFrame) -> dict[str, pd.Series]:
+    """Return the SAF that targeting by flight supplies per flight, per day and per week.
+
+    The 50 % blend goes to the best flights, within the SAF of a ``SAF_USAGE_SHARE`` blend on
+    every flight. Weeks run from Monday to Sunday.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    dict[str, pandas.Series]
+        The SAF in tonnes, by key of ``SAF_BINS_T``: that of each flight getting some, and of
+        every day and week of the run, 0 without any.
+    """
+    flights = best_flights(impact, SAF50, SAF50_SHARE, usage_budget(impact))
+    all_days = sorted(impact["day"].unique())
+    days = flights.groupby("day")["saf (t)"].sum().reindex(all_days, fill_value=0.0)
+    weeks = days.groupby(week_of(days.index)).sum()
+    return {"flight": flights["saf (t)"], "day": days, "week": weeks}
+
+
+def week_of(days: pd.Index) -> pd.PeriodIndex:
+    """Return the week, from Monday to Sunday, of each day."""
+    return pd.to_datetime(days).to_period("W-SUN")
+
+
+def supply_summary(supplied: dict[str, pd.Series]) -> pd.DataFrame:
+    """Summarise the SAF supplied per flight, per day and per week.
+
+    Parameters
+    ----------
+    supplied
+        From `saf_supplied`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per flight, day and week: how many there are, how many get SAF, and the mean,
+        median, 90th percentile and maximum, in tonnes, those without SAF included.
+    """
+    return pd.DataFrame(
+        {
+            f"per {period}": {
+                "count": len(saf),
+                "with saf": (saf > 0).sum(),
+                "mean (t)": saf.mean(),
+                "median (t)": saf.median(),
+                "90th percentile (t)": saf.quantile(0.9),
+                "max (t)": saf.max(),
+            }
+            for period, saf in supplied.items()
+        }
+    ).T.astype({"count": int, "with saf": int})
+
+
 def style_axes(ax: plt.Axes) -> None:
     """Make the grid and axes recessive."""
     ax.grid(axis="y", color=GRID, linewidth=0.8)
@@ -931,6 +992,56 @@ def plot_days(impact: pd.DataFrame, stem: str) -> Path:
     return save(fig, f"{stem}_saf50_days")
 
 
+def plot_saf_supply(supplied: dict[str, pd.Series], stem: str) -> Path:
+    """Plot the histograms of the SAF that targeting supplies per flight, day and week.
+
+    Days and weeks without SAF are left out of the bars, and counted in the titles.
+
+    Parameters
+    ----------
+    supplied
+        From `saf_supplied`.
+    stem
+        Name of the run, for the file name.
+
+    Returns
+    -------
+    pathlib.Path
+        The PNG written.
+    """
+    fig, axes = plt.subplots(1, len(supplied), figsize=(12, 4.5), layout="constrained")
+    days_in_week = pd.Series(week_of(supplied["day"].index)).value_counts()
+    titles = {
+        "flight": f"Per flight: {len(supplied['flight'])} flights",
+        "day": f"Per day: {(supplied['day'] > 0).sum()} of {len(supplied['day'])} days",
+        "week": f"Per week: {(supplied['week'] > 0).sum()} of {len(supplied['week'])} weeks, "
+        f"{(days_in_week < DAYS_PER_WEEK).sum()} incomplete",
+    }
+    for ax, (period, saf) in zip(axes, supplied.items(), strict=True):
+        width = SAF_BINS_T[period]
+        bins = np.arange(0, saf.max() + width, width)
+        ax.hist(saf[saf > 0], bins=bins, color=COLOURS["50 % SAF"], edgecolor="white")
+        ax.set_xlim(0, bins[-1])
+        for axis in (ax.xaxis, ax.yaxis):
+            axis.set_major_locator(MaxNLocator(integer=True, steps=[1, 2, 5, 10]))
+        ax.set_xlabel(f"SAF per {period} (t), bins of {width:g} t", color=INK_SECONDARY)
+        ax.set_ylabel(f"Number of {period}s", color=INK_SECONDARY)
+        ax.set_title(
+            f"{titles[period]}\nLargest: {saf.max():.1f} t",
+            color=INK,
+            loc="left",
+            fontsize="medium",
+        )
+        style_axes(ax)
+    fig.suptitle(
+        f"SAF supplied to the best flights as a 50 % blend, {supplied['flight'].sum():.0f} t",
+        color=INK,
+        x=0.01,
+        ha="left",
+    )
+    return save(fig, f"{stem}_saf50_supply")
+
+
 def plot_blend_changes(changes: pd.DataFrame, stem: str) -> Path:
     """Plot the change of the contrail EF, the nvPM emissions and the fuel with the blend.
 
@@ -1075,6 +1186,11 @@ def main(argv: list[str] | None = None) -> None:
         "Best days for the 50 %% blend\n%s\n",
         best_days(impact, SAF50, SAF50_SHARE, usage_budget(impact)).round(2).to_string(),
     )
+    supplied = saf_supplied(impact)
+    LOG.info(
+        "SAF supplied to the best flights as a 50 %% blend\n%s\n",
+        supply_summary(supplied).round(2).to_string(),
+    )
     for path in (
         plot_daily(days, stem),
         plot_concentration(impact, stem),
@@ -1082,6 +1198,7 @@ def main(argv: list[str] | None = None) -> None:
         plot_targeting(benefit, usage, stem),
         plot_ef_change(impact, stem),
         plot_days(impact, stem),
+        plot_saf_supply(supplied, stem),
         plot_blend_changes(changes, stem),
     ):
         LOG.info("Figure saved to %s", path)
