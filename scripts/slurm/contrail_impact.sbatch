@@ -2,7 +2,7 @@
 # Contrail impact of the flights leaving Le Bourget over a batch of days.
 # Submit from the repository root with the first day and the number of days:
 #   sbatch --job-name=contrails-20250111 scripts/slurm/contrail_impact.sbatch 2025-01-11 10
-# More options go to the script as they are, such as --scale-stand-ins or --meem both;
+# More options go to the script as they are, such as --scale-stand-ins or --unterstrasser;
 # --folder-suffix keeps the results of an earlier run, whose days would be skipped.
 # The job mostly waits for ERA5, hence one CPU. Each date of ERA5 is deleted once the batch is
 # done with it: run batches that share a date one after the other (--dependency=afterany).

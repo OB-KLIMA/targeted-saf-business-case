@@ -46,6 +46,10 @@ Assumptions
   default, the T4/T2 method, and the results go to ``original/``, or ``scaled/`` with
   ``--scale-stand-ins``. ``--meem both`` runs both methods on the weather of each day.
   Engines without data have a constant index either way.
+- Ice crystals surviving the sinking of the aircraft's wake: as large a share of their number
+  as of the ice mass. With ``--unterstrasser``, the share also depends on how many crystals
+  form, after large-eddy simulations, which pycontrails holds as experimental; the results go
+  to subfolders ending in ``_unterstrasser``.
 - Trajectories are resampled to a point a minute, as pycontrails expects; of points at the
   same time, the first is kept.
 - SAF: pycontrails' blend with Jet A-1, of more hydrogen and energy per kg, so more water
@@ -142,6 +146,7 @@ OUTPUT = Path(__file__).resolve().parents[1] / "output"
 ORIGINAL = "original"
 SCALED = "scaled"
 MEEM_SUFFIX = "_meem"
+UNTERSTRASSER_SUFFIX = "_unterstrasser"  # with --unterstrasser, after that of MEEM2
 # Whether MEEM2 gives the nvPM emissions, in each run of a day, by the value of --meem.
 MEEM_RUNS = {"off": (False,), "only": (True,), "both": (False, True)}
 
@@ -589,6 +594,8 @@ def contrail_impact(
     performance: PSFlight,
     emissions: Emissions,
     day_flights: pd.DataFrame,
+    *,
+    unterstrasser: bool = False,
 ) -> pd.DataFrame:
     """Run CoCiP on the flights and return their contrail impact and CO2 emitted.
 
@@ -604,6 +611,8 @@ def contrail_impact(
         The emissions model.
     day_flights
         The departures of the day, for their destination.
+    unterstrasser
+        Whether the ice crystals surviving the wake depend on how many form.
 
     Returns
     -------
@@ -621,6 +630,7 @@ def contrail_impact(
             "humidity_scaling": HistogramMatching(level_type="model", product_type="reanalysis"),
             "aircraft_performance": performance,
             "emissions": emissions,
+            "unterstrasser_ice_survival_fraction": unterstrasser,
         },
     )
     flown = cocip.eval(source=fleet)
@@ -782,7 +792,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ``start``, the first day (UTC), ``days``, the number of days, ``weather``, where
         ERA5 comes from, ``drop_weather``, whether to delete the cached ERA5,
         ``scale_stand_ins``, whether business jets fly with their own specifications,
-        ``meem``, a key of ``MEEM_RUNS``, and ``folder_suffix``, added to the subfolder.
+        ``meem``, a key of ``MEEM_RUNS``, ``unterstrasser``, whether the ice crystals
+        surviving the wake depend on how many form, and ``folder_suffix``, added to the
+        subfolder.
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument(
@@ -817,6 +829,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(off) or with both (default: %(default)s)",
     )
     parser.add_argument(
+        "--unterstrasser",
+        action="store_true",
+        help="let the share of ice crystals surviving the wake depend on how many form "
+        "(experimental)",
+    )
+    parser.add_argument(
         "--folder-suffix",
         default="",
         help="added to the subfolder of the results, to keep those of an earlier run",
@@ -829,9 +847,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 @dataclasses.dataclass
 class Run:
-    """The results of an emissions model over the days, and where they go."""
+    """The results of a version of the models over the days, and where they go."""
 
     emissions: Emissions
+    unterstrasser: bool
     csv_path: Path
     maps: Path
     impacts: list[pd.DataFrame]
@@ -841,7 +860,9 @@ class Run:
         return any(f"{day:%Y-%m-%d}" in set(impact["day"]) for impact in self.impacts)
 
 
-def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool, suffix: str) -> Run:
+def open_run(
+    csv_name: str, *, scale_stand_ins: bool, use_meem: bool, unterstrasser: bool, suffix: str
+) -> Run:
     """Return a run, with the results of the days already in its CSV.
 
     A job stopped by its time limit is submitted again: the days in the CSV are kept.
@@ -850,7 +871,7 @@ def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool, suffix: st
     ----------
     csv_name
         The name of its CSV.
-    scale_stand_ins, use_meem
+    scale_stand_ins, use_meem, unterstrasser
         The options of the run, which set its subfolder.
     suffix
         Added to the subfolder.
@@ -861,10 +882,10 @@ def open_run(csv_name: str, *, scale_stand_ins: bool, use_meem: bool, suffix: st
         The run.
     """
     subfolder = (SCALED if scale_stand_ins else ORIGINAL) + (MEEM_SUFFIX if use_meem else "")
-    subfolder += suffix
+    subfolder += (UNTERSTRASSER_SUFFIX if unterstrasser else "") + suffix
     csv_path = OUTPUT / subfolder / csv_name
     impacts = [pd.read_csv(csv_path)] if csv_path.exists() else []
-    return Run(Emissions(use_meem=use_meem), csv_path, PLOTS / subfolder, impacts)
+    return Run(Emissions(use_meem=use_meem), unterstrasser, csv_path, PLOTS / subfolder, impacts)
 
 
 def process_day(
@@ -905,12 +926,26 @@ def process_day(
     day_points = points[points["ectrl_id"].isin(day_flights["ectrl_id"])]
     met, rad = read_weather(day, area, weather)
     for run in runs:
-        impact = contrail_impact(fleet, met, rad, performance, run.emissions, day_flights)
+        impact = contrail_impact(
+            fleet,
+            met,
+            rad,
+            performance,
+            run.emissions,
+            day_flights,
+            unterstrasser=run.unterstrasser,
+        )
         per_fuel = [name for name in impact.columns if " (" in name]
         for pct, tag in zip(SAF_BLENDS_PCT, FUEL_TAGS[1:], strict=True):
             saf_fleet = [flight.copy(fuel=SAFBlend(pct)) for flight in fleet]
             saf_impact = contrail_impact(
-                saf_fleet, met, rad, performance, run.emissions, day_flights
+                saf_fleet,
+                met,
+                rad,
+                performance,
+                run.emissions,
+                day_flights,
+                unterstrasser=run.unterstrasser,
             )
             tagged = {name: name.replace(" (", f"{tag} (") for name in per_fuel}
             impact = impact.merge(
@@ -948,6 +983,7 @@ def main(argv: list[str] | None = None) -> None:
             csv_name,
             scale_stand_ins=args.scale_stand_ins,
             use_meem=use_meem,
+            unterstrasser=args.unterstrasser,
             suffix=args.folder_suffix,
         )
         for use_meem in MEEM_RUNS[args.meem]
