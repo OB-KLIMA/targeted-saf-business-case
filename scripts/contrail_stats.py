@@ -1,7 +1,8 @@
 """Basic statistics of a run of ``eurocontrol_flights.py``: contrail impact on Jet A-1 and SAF.
 
 Reads the CSVs of a run (all those in ``output/scaled_meem_full_flight/`` by default), logs the
-totals per month, per fuel, per day and per aircraft type, and how concentrated the contrail
+totals per month, per fuel, per day and per aircraft type, the contrail CO2e against the CO2,
+per km flown and saved per tonne of the SAF budget, per month, and how concentrated the contrail
 impact is on a few flights, and saves eight figures to the same subfolder of ``plots/``: the
 contrail CO2e per day and fuel, the share of the impact by share of flights, the SAF reduction
 of each flight's contrail CO2e against that of its nvPM number in cruise, the benefit of 50
@@ -480,6 +481,40 @@ def compare_usage(impact: pd.DataFrame) -> pd.DataFrame:
     usage["saved per saf (t/t)"] = usage["co2e saved (t)"] / usage["saf (t)"]
     usage["saved vs spread"] = usage["co2e saved (t)"] / usage["co2e saved (t)"].iloc[0]
     return usage
+
+
+def budget_ratios(impact: pd.DataFrame) -> pd.DataFrame:
+    """Return the contrail ratios of each use of the SAF budget, per month and for all.
+
+    The budget is ``SAF_USAGE_SHARE`` of all the fuel: of the month's, targeted at the best
+    flights of the month, or of all the months', targeted at the best flights of all.
+
+    Parameters
+    ----------
+    impact
+        A row per flight, from `read_impact`.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A row per ratio and use of the SAF, a column per month, then ``all``: the contrail
+        CO2e of all the flights against their CO2 on Jet A-1 and per km flown, and the
+        contrail CO2e saved per tonne of the budget.
+    """
+
+    def ratios(flights: pd.DataFrame) -> pd.Series:
+        saved = compare_usage(flights)["co2e saved (t)"]
+        co2e = flights["co2e (t)"].sum() - pd.concat([pd.Series({"Jet A-1": 0.0}), saved])
+        return pd.concat(
+            {
+                "contrail co2e / co2": co2e / flights["co2 (t)"].sum(),
+                "contrail co2e per km (kg)": KG_PER_T * co2e / flights["distance (km)"].sum(),
+                "co2e saved per saf budget (t/t)": saved / usage_budget(flights),
+            }
+        )
+
+    columns = {month: ratios(flights) for month, flights in impact.groupby(impact["day"].str[:7])}
+    return pd.DataFrame({**columns, "all": ratios(impact)})
 
 
 def best_days(impact: pd.DataFrame, tag: str, share: float, budget: float) -> pd.DataFrame:
@@ -1178,6 +1213,10 @@ def main(argv: list[str] | None = None) -> None:
         "SAF making %g %% of all the fuel, spread or targeted\n%s\n",
         PERCENT * SAF_USAGE_SHARE,
         usage.round(2).to_string(),
+    )
+    LOG.info(
+        "Contrail ratios per month with that SAF budget\n%s\n",
+        budget_ratios(impact).round(3).to_string(),
     )
     LOG.info(
         "The same SAF on every flight of the best days\n%s\n",
