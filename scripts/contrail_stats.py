@@ -1,10 +1,10 @@
 """Basic statistics of a run of ``eurocontrol_flights.py``: contrail impact on Jet A-1 and SAF.
 
-Reads the CSVs of a run (all those in ``output/original/`` by default), logs the totals per
-month, per fuel, per day and per aircraft type, and how concentrated the contrail impact is
-on a few flights, and saves eight figures to the same subfolder of ``plots/``: the contrail
-CO2e per day and fuel, the share of the impact by share of flights, the SAF reduction of each
-flight's contrail CO2e against that of its nvPM number in cruise, the contrail benefit of 50
+Reads the CSVs of a run (all those in ``output/scaled_meem_full_flight/`` by default), logs the
+totals per month, per fuel, per day and per aircraft type, and how concentrated the contrail
+impact is on a few flights, and saves eight figures to the same subfolder of ``plots/``: the
+contrail CO2e per day and fuel, the share of the impact by share of flights, the SAF reduction
+of each flight's contrail CO2e against that of its nvPM number in cruise, the benefit of 50
 % SAF by SAF allocated, best flights first, the change of the contrail EF by share of flights
 getting SAF, for each blend within the same SAF, the benefit of 50 % SAF on the best days
 against the best flights, the SAF that the best flights take per flight, day and week, and the
@@ -38,7 +38,8 @@ from pycontrails import JetA
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "output"
-DEFAULT_FOLDER = "original"  # subfolder of OUTPUT, as eurocontrol_flights.py names them
+# Subfolder of OUTPUT, as eurocontrol_flights.py names them.
+DEFAULT_FOLDER = "scaled_meem_full_flight"
 CSV_PATTERN = "contrail_impact_*.csv"  # the CSVs that eurocontrol_flights.py writes
 PLOTS = ROOT / "plots"
 PLOT_DPI = 150

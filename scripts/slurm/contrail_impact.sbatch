@@ -6,8 +6,8 @@
 # --folder-suffix keeps the results of an earlier run, whose days would be skipped.
 # The job mostly waits for ERA5, hence one CPU. Each date of ERA5 is deleted once the batch is
 # done with it: run batches that share a date one after the other (--dependency=afterany).
-# The maps go to plots/original/, the results to
-# output/original/contrail_impact_LFPB_<first day>_<days>d.csv (other subfolders with these
+# The maps go to plots/original_meem/, the results to
+# output/original_meem/contrail_impact_LFPB_<first day>_<days>d.csv (other subfolders with these
 # options), the log to output/slurm/, which Slurm does not create: mkdir -p output/slurm.
 #SBATCH --job-name=contrails
 #SBATCH --partition=slow

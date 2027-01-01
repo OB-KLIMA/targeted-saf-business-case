@@ -6,10 +6,10 @@ and logs their count per day, their aircraft types and destinations. For each da
 the actual trajectories through CoCiP (pycontrails) on ERA5, burning Jet A-1 and again
 burning each blend of ``SAF_BLENDS_PCT`` % SAF, logs the energy forcing, its CO2 equivalent,
 the CO2 emitted and the nvPM emission indices averaged over the cruise per flight, and
-saves a map of the trajectories to ``plots/original/``. The results per flight of every day
-go to a single CSV in ``output/original/``, written again after each day. Run again with the
-same arguments, the script skips the days already in that CSV, so a job stopped by its time
-limit resumes where it was.
+saves a map of the trajectories to ``plots/original_meem/``. The results per flight of every
+day go to a single CSV in ``output/original_meem/``, written again after each day. Run again
+with the same arguments, the script skips the days already in that CSV, so a job stopped by
+its time limit resumes where it was.
 
 Run with ``uv run python scripts/eurocontrol_flights.py --start 2025-01-01 --days 10``; the
 Slurm jobs of ``scripts/slurm/`` run it on the cluster. ``--weather cds`` reads ERA5 from
@@ -38,14 +38,13 @@ Assumptions
   actual type. Types without a proxy are left out. With ``--scale-stand-ins``, the jets
   under 30 t fly instead with their published masses, wing, engines and limits, and the
   others with their number of engines (see ``business_jets.py``); the results go to
-  ``scaled/`` in ``output/`` and ``plots/``.
+  ``scaled_meem/`` in ``output/`` and ``plots/``.
 - Fuel burnt below the weather's lowest level, some 20,000 ft: from the temperature of the
   standard atmosphere, without wind.
 - Soot: the nvPM emission indices come from the ICAO emissions databank, brought to cruise by
-  the T4/T2 method. With ``--meem``, they come from MEEM2, which pycontrails holds as
-  experimental, and the results go to ``original_meem/``, or ``scaled_meem/`` with both
-  options.
-  ``--meem both`` runs both methods on the weather of each day.
+  MEEM2, which pycontrails holds as experimental. With ``--meem off``, they come from its
+  default, the T4/T2 method, and the results go to ``original/``, or ``scaled/`` with
+  ``--scale-stand-ins``. ``--meem both`` runs both methods on the weather of each day.
   Engines without data have a constant index either way.
 - Trajectories are resampled to a point a minute, as pycontrails expects; of points at the
   same time, the first is kept.
@@ -139,7 +138,7 @@ HIGHLIGHT_CO2E_T = 10.0  # trajectories over this contrail CO2e are drawn in col
 PLOTS = Path(__file__).resolve().parents[1] / "plots"
 PLOT_DPI = 150
 OUTPUT = Path(__file__).resolve().parents[1] / "output"
-# Subfolders of the results, without and with --scale-stand-ins, and their suffix with --meem.
+# Subfolders of the results, without and with --scale-stand-ins, and their suffix with MEEM2.
 ORIGINAL = "original"
 SCALED = "scaled"
 MEEM_SUFFIX = "_meem"
@@ -812,12 +811,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--meem",
-        nargs="?",
-        choices=["only", "both"],
-        const="only",
-        default="off",
-        help="estimate the nvPM emissions with MEEM2 (experimental), not the T4/T2 method, "
-        "or with both",
+        choices=list(MEEM_RUNS),
+        default="only",
+        help="estimate the nvPM emissions with MEEM2 only (experimental), with the T4/T2 method "
+        "(off) or with both (default: %(default)s)",
     )
     parser.add_argument(
         "--folder-suffix",
